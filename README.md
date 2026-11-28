@@ -147,7 +147,8 @@ Tags: Vorbis/FLAC/APE as above, ID3 `TXXX:<name>`, MP4 `----:com.apple.iTunes:<n
 * **Existing library:** `beet firstreleasedate [-n] [QUERY]` – one release lookup per album (singletons: one recording
   lookup each); only this plugin's fields and tags change, a second run changes nothing. `-n` / `--pretend` only shows
   what would change. Albums from other data sources are counted (`other_source`) and skipped. The last line is a
-  summary: `FIRSTRELEASEDATE-RESULT albums=…, tracks=…, changed=…, no_date=…, suspect=…, original=…, other_source=…`.
+  summary: `FIRSTRELEASEDATE-RESULT albums=…, tracks=…, changed=…, no_date=…, suspect=…, original=…, other_source=…`
+  (plus `lookup_failed=…` when a MusicBrainz request failed; stored values are then kept).
 * **Undo:** `beet firstreleasedate --remove [-n] [QUERY]` removes all fields of the plugin from the database and
   deletes its tags from the files (beets' `modify field!` only clears the database); running the fill again restores
   everything.

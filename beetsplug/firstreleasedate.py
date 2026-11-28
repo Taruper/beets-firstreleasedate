@@ -181,6 +181,10 @@ def year_of(value) -> int:
     return date[0] if date else 0
 
 
+class LookupFailed(Exception):
+    """A MusicBrainz request failed: the answer is unknown - never treat that as "no original" (would delete data)."""
+
+
 class YearType(types.Integer):
     """beets integer (0 = unknown, numeric queries) that formats an unknown year as empty text, not '0'."""
 
@@ -534,12 +538,16 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             self._api = MusicBrainzAPI()
         return self._api
 
-    def _lookup(self, recording_id: str) -> dict:
+    def _lookup(self, recording_id: str, strict: bool = False) -> dict:
+        """Recording with its relations. strict=True raises LookupFailed instead of returning {} on a failed request -
+        used wherever an empty answer would remove stored values (a network hiccup must never delete a date)."""
         if recording_id not in self._lookups:
             try:
                 self._lookups[recording_id] = self._mb().get_recording(recording_id, includes=["recording-rels"])
             except Exception as exc:  # noqa: BLE001 – a failed lookup must not break an import
                 self._log.warning("firstreleasedate: recording {0} not available: {1}", recording_id, exc)
+                if strict:
+                    raise LookupFailed(recording_id) from exc
                 return {}
         return self._lookups[recording_id]
 
@@ -550,12 +558,14 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         return mode == "all" or is_compilation(item)
 
     def original_fields(self, item) -> dict:
-        """{ORIG_*: value} for an item whose recording was made from an earlier one, else {}."""
+        """{ORIG_*: value} for an item whose recording was made from an earlier one, else {}.
+        Raises LookupFailed when MusicBrainz could not be asked - callers then keep the stored values."""
         if not item.get("mb_trackid") or not from_musicbrainz(item) or not self.wants_versions(item):
             return {}
-        found = find_original(self._lookup, item.get("mb_trackid"), parse_date(item.get(DATE_FIELD)))
+        strict = lambda rid: self._lookup(rid, strict=True)  # noqa: E731
+        found = find_original(strict, item.get("mb_trackid"), parse_date(item.get(DATE_FIELD)))
         if not found:
-            own = self._lookup(item.get("mb_trackid"))
+            own = strict(item.get("mb_trackid"))
             # a recording linked as identical ("first track release") has its link – class M, not "unlinked"
             if (VERSION_WORDS_RE.search(own.get("disambiguation") or "") and not derived_from(own)
                     and not duplicates_of(own)):
@@ -582,7 +592,10 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                     # beets only applies values that exist: a date the new match does not have (or the check
                     # dropped) would otherwise stay from the file or an earlier import
                     self._remove(item, [f for f in (DATE_FIELD, SUSPECT_FIELD) if track.get(f) is None])
-                new = self.original_fields(item)
+                try:
+                    new = self.original_fields(item)
+                except LookupFailed:
+                    continue  # MusicBrainz not reachable: keep what is stored, next refresh tries again
                 for field in ORIG_FIELDS:
                     if new.get(field):
                         item[field] = new[field]
@@ -653,7 +666,12 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         totals["tracks"] += 1
         probe = {"mb_trackid": item.mb_trackid, "comp": item.comp, "albumtypes": item.get("albumtypes"),
                  DATE_FIELD: new.get(DATE_FIELD)}
-        new = {**new, **self.original_fields(probe)}
+        try:
+            new = {**new, **self.original_fields(probe)}
+        except LookupFailed:
+            # MusicBrainz not reachable: keep the stored original fields unchanged instead of removing them
+            totals["lookup_failed"] = totals.get("lookup_failed", 0) + 1
+            new = {**new, **{field: item.get(field) for field in ORIG_FIELDS if item.get(field)}}
         if not new.get(DATE_FIELD):
             totals["no_date"] += 1
         if new.get(SUSPECT_FIELD):

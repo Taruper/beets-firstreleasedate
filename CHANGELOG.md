@@ -43,6 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A failed MusicBrainz request no longer counts as "no original recording": stored original dates (and their
+  file tags) are kept instead of removed; the next refresh tries again.
 - A date (or suspect mark, or version source) that a re-import or `beet firstreleasedate` no longer supports is
   removed from the file as well as from the database; before, the old tag stayed in the file and `beet update`
   brought it back. Tags the plugin did not remove itself (e.g. written by Picard) are left alone.

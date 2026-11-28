@@ -165,7 +165,7 @@ def test_unlinked_version_is_flagged_for_the_work_list():
     plugin.wants_versions = lambda item: True
     data = {"mama2007": {"first_release_date": "2007-10-01", "disambiguation": "2007 remix"},
             "mama1983": {"first_release_date": "1983-08-22", "disambiguation": ""}}
-    plugin._lookup = lambda rid: data.get(rid, {})
+    plugin._lookup = lambda rid, strict=False: data.get(rid, {})
     assert plugin.original_fields({"mb_trackid": "mama2007", fr.DATE_FIELD: "2007-10-01"}) == {fr.UNLINKED_FIELD: 1}
     assert plugin.original_fields({"mb_trackid": "mama1983", fr.DATE_FIELD: "1983-08-22"}) == {}
 
@@ -267,14 +267,14 @@ def test_only_musicbrainz_matches_count(source, expected):
 
 def test_discogs_ids_are_never_sent_to_musicbrainz():
     plugin = plugin_with(follow_versions="all")
-    plugin._lookup = lambda rid: pytest.fail(f"MusicBrainz request for {rid}")
+    plugin._lookup = lambda rid, strict=False: pytest.fail(f"MusicBrainz request for {rid}")
     discogs = Item(mb_trackid="123456", data_source="Discogs", **{fr.DATE_FIELD: "1999"})
     assert plugin.original_fields(discogs) == {}
 
 
 def test_import_leaves_discogs_items_alone():
     plugin = plugin_with(follow_versions="all")
-    plugin._lookup = lambda rid: pytest.fail(f"MusicBrainz request for {rid}")
+    plugin._lookup = lambda rid, strict=False: pytest.fail(f"MusicBrainz request for {rid}")
     item = BeetsItem(mb_trackid="123456", data_source="Discogs", title="t")
     item[fr.DATE_FIELD] = "1984"  # e.g. from a Picard tag in the file
     plugin.imported(None, Task([item], [TrackInfo(title="t")]))
@@ -520,6 +520,19 @@ def test_reimport_removes_a_date_the_new_match_does_not_back():
     plugin.imported(None, Task([item, kept], tracks))
     assert fr.DATE_FIELD not in item.keys() and fr.SUSPECT_FIELD not in item.keys()
     assert kept[fr.DATE_FIELD] == "1971"
+
+
+def test_failed_musicbrainz_request_never_removes_stored_originals():
+    # review 2026-11-28: a network error counted as "no original" – stored values (and, since 0.2.0, the tag in the
+    # file) would have been deleted. Now everything stays as it is; the next run tries again.
+    plugin = plugin_with(follow_versions="all")
+    plugin._mb = lambda: (_ for _ in ()).throw(OSError("MusicBrainz not reachable"))
+    plugin._lookups = {}
+    item = BeetsItem(title="t", mb_trackid="remix2007", data_source="MusicBrainz")
+    item.update({fr.ORIG_DATE_FIELD: "1983-08-22", fr.ORIG_ID_FIELD: "mama1983"})
+    plugin.imported(None, Task([item], [TrackInfo(title="t", **{fr.DATE_FIELD: "2007-10-01"})]))
+    assert item[fr.ORIG_DATE_FIELD] == "1983-08-22" and item[fr.ORIG_ID_FIELD] == "mama1983"
+    assert id(item) not in plugin._clear_tags  # no tag deletion on the next write
 
 
 def test_removed_date_is_also_removed_from_the_file(lib, tmp_path):
