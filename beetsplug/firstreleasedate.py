@@ -5,7 +5,8 @@ and the first release date of the RELEASE GROUP (`original_year/...`, e.g. 1973)
 both are the compilation's dates, so a 1973 song shows up as 2000 and lands in "songs from the 2000s".
 
 MusicBrainz already delivers the first release date of every recording in the same release lookup beets makes
-during import and `mbsync` (no extra request). beets 2.14 reads it (`first_release_date` in the recording data) but
+during import, `mbsync` and `beet firstreleasedate` (no extra request). beets 2.14 reads it (`first_release_date` in the
+recording data) but
 never uses it (beets issue #1498, open since 2015). This plugin takes it over – nothing else:
 
     item fields (flexible):  recording_first_release_date   "1984-11-13" / "1985-07" / "1985"
@@ -54,10 +55,14 @@ Plausibility (never "corrects" anything, only drops impossible values and marks 
       recording that is not merged at MusicBrainz yet – a candidate for a MusicBrainz edit)
     * a value that is no longer backed by the chosen MusicBrainz match (re-import, refresh) is removed from the
       database and from the file, so `beet update` cannot bring it back
+    * an original date that is not strictly earlier than the recording's own date is never stored or written
+    * a track that cannot be mapped to the release's tracklist is skipped (counted `unmatched`), never emptied
 
 Commands
-    beet firstreleasedate [-n] [QUERY]   fill existing albums: one MusicBrainz lookup per album (beets' rate limit),
-                                         tracks matched by release track id; -n only shows what would change
+    beet firstreleasedate [-n] [QUERY]   fill/refresh existing albums: one MusicBrainz lookup per album (beets' rate
+                                         limit), tracks mapped like beets' mbsync (release track id, else recording id
+                                         plus disc/track); -n only shows what would change. Run it after `mbsync`:
+                                         mbsync refreshes dates and suspect marks of albums, but not version sources.
     beet firstreleasedate --remove [-n] [QUERY]
                                          undo: remove all fields of this plugin from the database AND its tags from
                                          the files (beets' own `modify field!` leaves plugin tags in the files)
@@ -67,13 +72,16 @@ Commands
                                          artist; same work and artist), deprecated duplicate links to merge, and dates
                                          that only come from a Bootleg/Promotion/Pseudo-Release.
 How it gets the data: event `mb_track_extract` (raw recording data, import + mbsync), checks in `albuminfo_received`,
-version links on `import_task_apply` (after the match is chosen – never for every search candidate).
+version links on `import_task_apply` (after the match is chosen – never for every search candidate), re-applied in an
+import stage after beets' re-import bookkeeping; `album_matched` with library items (mbsync) drops values the new
+data no longer has. mbsync does NOT follow version links (that would cost requests): `beet firstreleasedate` does.
 """
 
 from __future__ import annotations
 
 import re
 import time
+from collections import defaultdict
 from typing import ClassVar
 
 from beets import metadata_plugins, ui
@@ -93,6 +101,10 @@ UNLINKED_FIELD = "recording_version_unlinked"
 ORIG_FIELDS = (ORIG_DATE_FIELD, ORIG_ID_FIELD, UNLINKED_FIELD)
 STORED_FIELDS = (DATE_FIELD, SUSPECT_FIELD, *ORIG_FIELDS)
 TAG_FIELDS = (DATE_FIELD, ORIG_DATE_FIELD)
+# tag fields ("a;b") this plugin removed from the item whose tags are still to be deleted from the file: kept in the
+# database until a write of the item's own file succeeds, so a locked file or `import.write: no` cannot leave a stale
+# tag behind for good. Only these tags are ever deleted - never one the plugin did not remove (Picard, the user).
+PENDING_FIELD = "firstreleasedate_clear_tags"
 # the *_year fields are computed from the dates (never stored, so they can never disagree with the date or the file
 # tag, e.g. after `beet update` of a file whose tag another program removed); stored copies came from early versions
 COMPUTED_YEARS = {YEAR_FIELD: DATE_FIELD, ORIG_YEAR_FIELD: ORIG_DATE_FIELD}
@@ -132,6 +144,59 @@ def earlier_or_same(a: tuple[int, int, int], b: tuple[int, int, int]) -> bool:
         if x != y:
             return x < y
     return True
+
+
+def original_is_earlier(own_value, original_value) -> bool:
+    """Is the original (source recording) date strictly earlier than the recording's own date? Partial dates count
+    as "could be the same" ("1980" vs 1980-05-01 is not earlier); an unknown own date never allows an original."""
+    own, original = parse_date(own_value), parse_date(original_value)
+    return bool(own and original and not earlier_or_same(own, original))
+
+
+def drop_invalid_original(values: dict) -> bool:
+    """Guard: remove the original date (and its recording id) from `values` (field -> value, None = remove) when it
+    is not strictly earlier than the recording's own date - players show the original first, so such a value would
+    show a wrong song year. Returns whether something was dropped."""
+    if values.get(ORIG_DATE_FIELD) and not original_is_earlier(values.get(DATE_FIELD), values[ORIG_DATE_FIELD]):
+        values[ORIG_DATE_FIELD] = values[ORIG_ID_FIELD] = None
+        return True
+    return False
+
+
+def pending_tags(item) -> set[str]:
+    """Tag fields this plugin removed from the item that still have to be deleted from its file."""
+    return {f.strip() for f in str(item.get(PENDING_FIELD) or "").split(";") if f.strip() in TAG_FIELDS}
+
+
+def set_pending_tags(item, fields) -> None:
+    fields = {f for f in fields if f in TAG_FIELDS}
+    if fields:
+        value = ";".join(sorted(fields))
+        if item.get(PENDING_FIELD) != value:
+            item[PENDING_FIELD] = value
+    elif PENDING_FIELD in item.keys():
+        del item[PENDING_FIELD]
+
+
+def track_mapper(info):
+    """item -> its TrackInfo in `info` (or None), mapped like beets' mbsync: release track id first, else the
+    recording id, several copies of a recording on the release told apart by disc and track number."""
+    by_release_track = {t.release_track_id: t for t in info.tracks if t.get("release_track_id")}
+    by_recording = defaultdict(list)
+    for track in info.tracks:
+        if track.get("track_id"):
+            by_recording[track.track_id].append(track)
+
+    def find(item):
+        if item.get("mb_releasetrackid") and item.mb_releasetrackid in by_release_track:
+            return by_release_track[item.mb_releasetrackid]
+        found = by_recording.get(item.get("mb_trackid") or "") or []
+        if len(found) == 1:
+            return found[0]
+        return next((t for t in found if t.get("medium_index") == item.get("track")
+                     and t.get("medium") == item.get("disc")), None)
+
+    return find
 
 
 def from_musicbrainz(obj) -> bool:
@@ -215,7 +280,12 @@ def duplicates_of(recording: dict) -> list[str]:
 
 def find_original(lookup, recording_id: str, own) -> tuple[str, str] | None:
     """Follow version links (up to MAX_HOPS) → (recording id, date) of the earliest source recording that came out
-    strictly earlier than `own` (the recording's own first release date); None if there is none."""
+    strictly earlier than `own` (the recording's own first release date); None if there is none.
+
+    Without an own date there is nothing to compare with: no original (better no date than a wrong one - a source
+    date could even be later than the release you own), and no request is made."""
+    if not own:
+        return None
     best = None
     seen, queue = {recording_id}, [recording_id]
     for _ in range(MAX_HOPS + 1):
@@ -232,7 +302,7 @@ def find_original(lookup, recording_id: str, own) -> tuple[str, str] | None:
         if not nxt:
             break
         queue = nxt
-    if best is None or (own and earlier_or_same(own, best[1])):
+    if best is None or earlier_or_same(own, best[1]):
         return None
     return best[0], format_date(best[1])
 
@@ -259,18 +329,19 @@ OTHER_PERFORMANCE_RE = re.compile(
 OTHER_PERFORMANCE_ATTRIBUTES = {"live", "cover", "partial", "instrumental", "medley", "karaoke", "a cappella"}
 
 
+# console output stays ASCII apart from "±" (Windows consoles show an en dash or an ellipsis as "?")
 EVIDENCE_LABELS = {
-    "A": "same ISRC as a recording from an earlier year – almost certainly the same recording, entered twice",
-    "B1": "same artist and title, length ±2 s, earlier year – possibly the same recording, check",
-    "W": "same artist, same work, earlier year, length ±5 s, neither live nor cover according to MusicBrainz – "
+    "A": "same ISRC as a recording from an earlier year - almost certainly the same recording, entered twice",
+    "B1": "same artist and title, length ±2 s, earlier year - possibly the same recording, check",
+    "W": "same artist, same work, earlier year, length ±5 s, neither live nor cover according to MusicBrainz - "
          "possibly the same recording, check",
-    "B2": "same artist and title, earlier year, length ±3–5 s or unknown – weak hint",
+    "B2": "same artist and title, earlier year, length ±3-5 s or unknown - weak hint",
     "V": "remix/edit/remaster without a link to its source",
-    "C": "a version of its own (live, remix, cover, version …) – the date is right",
-    "E": "earlier version only in the same year (e.g. a single ahead of the album) – no matter for the song year",
-    "D": "nothing earlier at MusicBrainz – usually really first released on this album",
-    "M": "linked as identical (deprecated \"first track release\"/\"remaster\") – merge at MusicBrainz",
-    "S": "the date only comes from a Bootleg/Promotion/Pseudo-Release – possibly too early",
+    "C": "a version of its own (live, remix, cover, version ...) - the date is right",
+    "E": "earlier version only in the same year (e.g. a single ahead of the album) - no matter for the song year",
+    "D": "nothing earlier at MusicBrainz - usually really first released on this album",
+    "M": "linked as identical (deprecated \"first track release\"/\"remaster\") - merge at MusicBrainz",
+    "S": "the date only comes from a Bootleg/Promotion/Pseudo-Release - possibly too early",
 }
 LISTED = {"A", "B1", "W", "V", "M", "S"}
 OWN_VERSION_RE = re.compile(r"\b(live|remix|remixed|mix|version|edit|cover|re-?recorded|re-?recording|acoustic|demo|"
@@ -303,15 +374,15 @@ def case_of(unlinked: bool, disambiguation: str) -> tuple[str, str]:
     """(what the track probably is, what the MusicBrainz rules say to do) – Style/Recording, recording relationships."""
     text = (disambiguation or "").lower()
     if unlinked and "remaster" in text:
-        return ("remaster – the same recording as the original at MusicBrainz",
+        return ("remaster - the same recording as the original at MusicBrainz",
                 "check a merge (into the older recording), only if identical; \"remaster of\" is deprecated")
     if unlinked and re.search(r"\bedit\b", text):
-        return ("edit (shortened version) – a recording of its own",
+        return ("edit (shortened version) - a recording of its own",
                 "add the relationship \"edit of\" from this recording to its source")
     if unlinked:
-        return ("remix/mix – a recording of its own",
+        return ("remix/mix - a recording of its own",
                 "add the relationship \"remix of\" from this recording to its source")
-    return ("compilation recording only known from here at MusicBrainz – probably a duplicate of the original",
+    return ("compilation recording only known from here at MusicBrainz - probably a duplicate of the original",
             "check a merge, ONLY if identical (AcoustID, length ±5 s, no re-recording, no other mix)")
 
 
@@ -491,13 +562,21 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             self.template_fields[year_field] = lambda item, field=date_field: year_of(item.get(field))
         self._lookups: dict[str, dict] = {}
         self._works: dict[str, tuple[list[dict], int]] = {}
-        # items whose date this plugin removed: their tags are deleted on the next write (beets only writes fields
-        # that exist, so the old tag would stay in the file and come back with `beet update`)
-        self._clear_tags: dict[int, object] = {}
+        # beets' re-import (`import -L`, same path again) copies the old flexible fields back after the new match
+        # was applied; values this plugin decides on must come from the new match instead (removals are re-applied
+        # in the import stage below, because beets only skips copying a field that has a new, non-empty value)
+        from beets.importer import tasks as import_tasks
+
+        for field in STORED_FIELDS:
+            if field not in import_tasks.REIMPORT_FRESH_FIELDS_ITEM:
+                import_tasks.REIMPORT_FRESH_FIELDS_ITEM.append(field)
+        self.import_stages = [self.reapply]
         self.register_listener("mb_track_extract", self.extract)
         self.register_listener("import_task_apply", self.imported)
         self.register_listener("albuminfo_received", self.checked)
+        self.register_listener("album_matched", self.synced)
         self.register_listener("write", self.writing)
+        self.register_listener("after_write", self.written)
 
     @staticmethod
     def extract(data) -> dict:
@@ -513,23 +592,54 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         except Exception as exc:  # noqa: BLE001 – never break an import over an extra date
             self._log.warning("firstreleasedate: check skipped: {0}", exc)
 
-    def _remove(self, item, fields) -> None:
-        """Delete fields from the item; remember to delete the matching tags from the file on its next write."""
-        removed = False
+    @staticmethod
+    def _remove(item, fields) -> None:
+        """Delete fields from the item; the tags of exactly the removed tag fields are deleted from the file on the
+        next successful write (beets only writes fields that exist, so the old tag would stay in the file and come
+        back with `beet update`)."""
+        removed = set()
         for field in fields:
             if field in item.keys():
                 del item[field]
-                removed = True
-        if removed and any(f in TAG_FIELDS for f in fields):
-            self._clear_tags[id(item)] = item
+                removed.add(field)
+        if removed & set(TAG_FIELDS):
+            set_pending_tags(item, pending_tags(item) | removed)
+
+    def _set(self, item, values: dict) -> None:
+        """Apply decided values (field -> value, None = remove) to an item."""
+        for field, value in values.items():
+            if value:
+                if item.get(field) != value:
+                    item[field] = value
+            else:
+                self._remove(item, [field])
 
     def writing(self, item, path, tags) -> None:
-        """beets is about to write tags: drop this plugin's tags that were removed from the item in this run."""
-        if self._clear_tags.pop(id(item), None) is not item:
-            return
-        for field in TAG_FIELDS:
+        """beets is about to write tags: delete the tags this plugin removed from the item (and only those), and never
+        write an original date that is not strictly earlier than the recording's own date."""
+        for field in pending_tags(item):
             if not item.get(field) and not tags.get(field):
                 tags[field] = None  # MediaFile.update: None deletes the tag
+        if (from_musicbrainz(item) and tags.get(ORIG_DATE_FIELD)
+                and not original_is_earlier(tags.get(DATE_FIELD), tags[ORIG_DATE_FIELD])):
+            tags[ORIG_DATE_FIELD] = None
+
+    @staticmethod
+    def written(item, path) -> None:
+        """A write of the item's own file succeeded: the pending tag deletions are done."""
+        if PENDING_FIELD not in item.keys() or path != item.path:
+            return  # e.g. `convert` writing a copy: the item's own file still has the tags
+        del item[PENDING_FIELD]
+        # beets stores the item after writing in import, mbsync, `beet write`/`modify` and this plugin; delete the
+        # row right away as well, so a caller that does not store cannot leave the flag behind
+        db = getattr(item, "_db", None)
+        if item.id and db is not None:
+            try:
+                with db.transaction() as tx:
+                    tx.mutate(f"DELETE FROM {item._flex_table} WHERE entity_id=? AND key=?",
+                              (item.id, PENDING_FIELD))
+            except Exception:  # noqa: BLE001 – the next store does it anyway
+                pass
 
     def _mb(self):
         if not hasattr(self, "_api"):
@@ -583,25 +693,88 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             return [(item, mapping.get(item)) for item in task.items]
         return [(task.item, getattr(match, "info", None))]
 
+    DECISIONS = "_firstreleasedate_decisions"  # attribute on the import task: [(item, decided values)]
+
     def imported(self, session, task) -> None:
+        """The match is chosen and applied (before beets adds the items): decide this plugin's fields per item."""
+        decisions = []
         try:
             for item, track in self._matched(task):
                 if not from_musicbrainz(item):
                     continue  # Discogs & co.: nothing to ask MusicBrainz, nothing to take away
+                values: dict = {}
                 if track is not None:
                     # beets only applies values that exist: a date the new match does not have (or the check
                     # dropped) would otherwise stay from the file or an earlier import
-                    self._remove(item, [f for f in (DATE_FIELD, SUSPECT_FIELD) if track.get(f) is None])
+                    values.update({f: track.get(f) for f in (DATE_FIELD, SUSPECT_FIELD)})
+                    self._set(item, values)
                 try:
                     new = self.original_fields(item)
+                    values.update({f: new.get(f) for f in ORIG_FIELDS})
                 except LookupFailed:
-                    continue  # MusicBrainz not reachable: keep what is stored, next refresh tries again
-                for field in ORIG_FIELDS:
-                    if new.get(field):
-                        item[field] = new[field]
-                self._remove(item, [f for f in ORIG_FIELDS if not new.get(f)])
+                    pass  # MusicBrainz not reachable: keep what is stored, next refresh tries again
+                # the guard also covers a kept original that the new own date no longer allows
+                if drop_invalid_original({DATE_FIELD: item.get(DATE_FIELD), ORIG_DATE_FIELD: item.get(ORIG_DATE_FIELD),
+                                          **values}):
+                    values[ORIG_DATE_FIELD] = values[ORIG_ID_FIELD] = None
+                self._set(item, values)
+                decisions.append((item, values, pending_tags(item)))
         except Exception as exc:  # noqa: BLE001
             self._log.warning("firstreleasedate: original recordings skipped: {0}", exc)
+        setattr(task, self.DECISIONS, decisions)
+
+    def reapply(self, session, task) -> None:
+        """Import stage (after beets applied the match and added the items, before files are moved and written):
+        beets' re-import bookkeeping (`reimport_metadata`) has copied the replaced items' flexible fields back,
+        including values this plugin removed - re-apply the decisions and store them."""
+        try:
+            for item, values, pending in getattr(task, self.DECISIONS, None) or []:
+                self._set(item, values)
+                current = {f: item.get(f) for f in (DATE_FIELD, ORIG_DATE_FIELD)}
+                if drop_invalid_original(current):
+                    self._remove(item, [ORIG_DATE_FIELD, ORIG_ID_FIELD])
+                # the replaced item's pending deletions may have overwritten this run's ones: keep both
+                set_pending_tags(item, pending | pending_tags(item))
+                item.store()
+            if getattr(task, "apply", False):
+                self._left_musicbrainz(task)
+        except Exception as exc:  # noqa: BLE001 – never break an import over an extra date
+            self._log.warning("firstreleasedate: re-import check skipped: {0}", exc)
+
+    def _left_musicbrainz(self, task) -> None:
+        """An item re-matched from MusicBrainz to another data source (Discogs & co.): this plugin's MusicBrainz
+        values no longer belong to it - remove them, and their tags on the next write."""
+        replaced = getattr(task, "replaced_items", None) or {}
+        for item in task.imported_items():
+            if from_musicbrainz(item):
+                continue
+            before = replaced.get(item) or []
+            if not any(from_musicbrainz(old) for old in before):
+                continue  # always another source: leave its fields and tags alone (e.g. a Picard tag)
+            had_tags = {f for f in TAG_FIELDS if item.get(f) or any(old.get(f) for old in before)}
+            fields = [f for f in (*STORED_FIELDS, *COMPUTED_YEARS) if f in item.keys()]
+            if not fields and not had_tags:
+                continue
+            self._remove(item, fields)
+            set_pending_tags(item, pending_tags(item) | had_tags)
+            item.store()
+
+    def synced(self, match) -> None:
+        """`album_matched` with items that are already in the library = beets' mbsync (import candidates are not in
+        the library yet). Before beets applies the new data, drop the values it no longer has: beets only applies
+        values that exist, so a removed date or a stale suspect mark would stay. No extra request."""
+        try:
+            if not from_musicbrainz(match.info):
+                return
+            for item, track in (getattr(match, "mapping", None) or {}).items():
+                if not getattr(item, "id", None) or not from_musicbrainz(item):
+                    continue
+                self._remove(item, [f for f in (DATE_FIELD, SUSPECT_FIELD) if track.get(f) is None])
+                if item.get(ORIG_DATE_FIELD) and not original_is_earlier(track.get(DATE_FIELD),
+                                                                         item.get(ORIG_DATE_FIELD)):
+                    self._remove(item, [ORIG_DATE_FIELD, ORIG_ID_FIELD])
+        except Exception as exc:  # noqa: BLE001
+            self._log.warning("firstreleasedate: mbsync check skipped: {0}", exc)
 
     def commands(self):
         command = ui.Subcommand("firstreleasedate",
@@ -629,7 +802,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
 
     def fill(self, lib, query, *, pretend: bool) -> dict:
         totals = {"albums": 0, "tracks": 0, "changed": 0, "no_date": 0, "suspect": 0, "original": 0,
-                  "other_source": 0}
+                  "other_source": 0, "unmatched": 0}
         for album in lib.albums(query):
             if not album.mb_albumid:
                 continue
@@ -640,12 +813,17 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             if info is None:
                 self._log.warning("firstreleasedate: {0}: release {1} not found", album, album.mb_albumid)
                 continue
-            by_track = {t.release_track_id: t for t in info.tracks if t.release_track_id}
+            find_track = track_mapper(info)
             totals["albums"] += 1
             for item in album.items():
-                track = by_track.get(item.mb_releasetrackid)
-                self._apply(item, {f: track.get(f) for f in (DATE_FIELD, SUSPECT_FIELD)} if track else {},
-                            totals, pretend)
+                track = find_track(item)
+                if track is None:
+                    # not on the release as MusicBrainz has it now (tracklist re-entered, merged release with new
+                    # track ids, no ids at all): unknown is not "no date" - leave the item exactly as it is
+                    totals["unmatched"] += 1
+                    self._log.info("firstreleasedate: {0}: not found in release {1}, skipped", item, album.mb_albumid)
+                    continue
+                self._apply(item, {f: track.get(f) for f in (DATE_FIELD, SUSPECT_FIELD)}, totals, pretend)
         # singletons (no album): one recording lookup each, no album context for plausibility checks
         for item in lib.items(list(query) + ["singleton:true"]):
             if item.album_id or not item.mb_trackid:  # "a , b" queries: the extra term only binds to the last part
@@ -672,6 +850,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             # MusicBrainz not reachable: keep the stored original fields unchanged instead of removing them
             totals["lookup_failed"] = totals.get("lookup_failed", 0) + 1
             new = {**new, **{field: item.get(field) for field in ORIG_FIELDS if item.get(field)}}
+        drop_invalid_original(new)
         if not new.get(DATE_FIELD):
             totals["no_date"] += 1
         if new.get(SUSPECT_FIELD):
@@ -681,9 +860,14 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         old = {f: item.get(f) for f in STORED_FIELDS}
         stale = [f for f in COMPUTED_YEARS if f in item.keys()]  # stored by an early version
         if _comparable(old) == _comparable(new) and not stale:
+            if pending_tags(item) and not pretend and ui.should_write():
+                # an earlier removal whose write failed or was skipped (locked file, `import.write: no`): try again
+                totals["tag_retry"] = totals.get("tag_retry", 0) + 1
+                if item.try_write():
+                    item.store()
             return
         totals["changed"] += 1
-        ui.print_(f"{item.artist} - {item.title}: {old.get(DATE_FIELD) or '–'} -> {new.get(DATE_FIELD) or '–'}"
+        ui.print_(f"{item.artist} - {item.title}: {old.get(DATE_FIELD) or '-'} -> {new.get(DATE_FIELD) or '-'}"
                   + (f" (original {new[ORIG_DATE_FIELD]})" if new.get(ORIG_DATE_FIELD) else "")
                   + (" (remix/edit without link)" if new.get(UNLINKED_FIELD) else "")
                   + (" (suspect)" if new.get(SUSPECT_FIELD) else ""))
@@ -695,9 +879,9 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         self._remove(item, [f for f in STORED_FIELDS if not new.get(f)])
         for field in stale:
             del item[field]
-        item.store()
         if ui.should_write():
-            item.try_write()
+            item.try_write()  # a successful write also clears the pending tag deletions
+        item.store()
 
     def _search(self, item):
         for attempt in range(3):  # MusicBrainz answers 503 when busy – wait and try again
@@ -712,23 +896,27 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         return None
 
     def _isrc_hits(self, recording_id: str) -> tuple[dict, list[dict]]:
-        """(recording with ISRCs, other recordings sharing one of its ISRCs)."""
+        """(recording with ISRCs, other recordings sharing one of its ISRCs). Raises LookupFailed when a request
+        failed - half the evidence must not look like "no evidence"."""
         try:
             rec = self._mb().get_recording(recording_id, includes=["isrcs"])
-        except Exception:  # noqa: BLE001
-            return {}, []
+        except Exception as exc:  # noqa: BLE001
+            self._log.warning("firstreleasedate: ISRCs of {0} not available: {1}", recording_id, exc)
+            raise LookupFailed(recording_id) from exc
         hits = []
         for isrc in (rec.get("isrcs") or [])[:3]:
             try:
                 data = self._mb()._get_resource(f"isrc/{isrc}")
-            except Exception:  # noqa: BLE001
-                continue
+            except Exception as exc:  # noqa: BLE001
+                self._log.warning("firstreleasedate: ISRC {0} not available: {1}", isrc, exc)
+                raise LookupFailed(isrc) from exc
             hits += [r for r in data.get("recordings") or [] if r.get("id") != recording_id]
         return rec, hits
 
     def _work_recordings(self, work_id: str) -> tuple[list[dict], int]:
-        """(recordings of a work with artist credits and work links, total count at MusicBrainz) – browsed 100 at a
-        time, at most `max_work_recordings` (0 = all): standards and classical works have thousands."""
+        """(recordings of a work with artist credits and work links, total count at MusicBrainz) - browsed 100 at a
+        time, at most `max_work_recordings` (0 = all): standards and classical works have thousands. Raises
+        LookupFailed when a request failed; only complete answers are cached."""
         if work_id in self._works:
             return self._works[work_id]
         cap = int(self.config["max_work_recordings"].get() or 0)
@@ -743,16 +931,18 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 recordings += batch
                 if not batch or len(recordings) >= total or (cap and len(recordings) >= cap):
                     break
-        except Exception as exc:  # noqa: BLE001 – one failed request must not end the list
+        except Exception as exc:  # noqa: BLE001
             self._log.warning("firstreleasedate: work {0} not available: {1}", work_id, exc)
+            raise LookupFailed(work_id) from exc
         if cap:
             recordings = recordings[:cap]
         self._works[work_id] = (recordings, total)
         return recordings, total
 
     def _releases(self, recording_id: str, pages: int = 3) -> list[dict] | None:
-        """All releases of a recording with status and dates (browse, 100 per request); None if the list could not
-        be read completely – a hint must never rest on half the data."""
+        """All releases of a recording with status and dates (browse, 100 per request); None if the recording has
+        more releases than `pages` requests read - a hint must never rest on half the data. Raises LookupFailed
+        when a request failed."""
         releases: list[dict] = []
         try:
             for _ in range(pages):
@@ -763,20 +953,25 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                     return releases
         except Exception as exc:  # noqa: BLE001
             self._log.warning("firstreleasedate: releases of {0} not available: {1}", recording_id, exc)
+            raise LookupFailed(recording_id) from exc
         return None
 
     def worklist(self, lib, query, *, show_all: bool = False, check_status: bool = False) -> dict:
-        """MusicBrainz work list, read-only – it never changes a field or a file:
+        """MusicBrainz work list, read-only - it never changes a field or a file:
 
         * compilation tracks only known from this compilation + unlinked remixes, sorted by evidence. Without
           evidence of an earlier version a track is counted, not listed: most of them really came out first on that
           compilation (new songs, soundtracks, covers, exclusive remixes).
-        * recordings linked to an earlier copy with a deprecated relationship (merge at MusicBrainz) – checked for
+        * recordings linked to an earlier copy with a deprecated relationship (merge at MusicBrainz) - checked for
           tracks with a stored source and for the tracks whose version links are followed (`follow_versions`).
         * dates that only come from a Bootleg / Promotion / Pseudo-Release (tracks older than their album; with
-          `check_status` every track of the query)."""
+          `check_status` every track of the query).
+
+        `failed` counts tracks whose check could not be completed (a MusicBrainz request failed - run it again);
+        `too_many_releases` counts tracks with more releases than the status check reads (not checked)."""
         totals = {k: 0 for k in EVIDENCE_LABELS}
         totals["failed"] = 0
+        totals["too_many_releases"] = 0
         items = sorted((i for i in lib.items(query) if i.mb_trackid and from_musicbrainz(i)),
                        key=lambda i: (i.albumartist, i.album, i.disc, i.track))
         for item in items:
@@ -791,7 +986,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
 
     @staticmethod
     def _header(klass: str, item, kind: str = "", action: str = "") -> None:
-        ui.print_(f"[{klass}] {item.artist} - {item.title}  [{item.album}]  here: {item.get(DATE_FIELD) or '–'}  "
+        ui.print_(f"[{klass}] {item.artist} - {item.title}  [{item.album}]  here: {item.get(DATE_FIELD) or '-'}  "
                   f"https://musicbrainz.org/recording/{item.mb_trackid}")
         ui.print_(f"    evidence: {EVIDENCE_LABELS[klass]}")
         if kind:
@@ -808,19 +1003,23 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             totals["failed"] += 1
             return
         found = candidates(item, results, tolerance=VERSION_LENGTH_TOLERANCE if unlinked else LENGTH_TOLERANCE)
-        rec, isrc_hits = ({}, []) if unlinked else self._isrc_hits(item.mb_trackid)
         work_hits, work_note = [], ""
         work_id = (item.get("mb_workid") or "").strip()
-        if work_id and not unlinked:
-            recordings, total = self._work_recordings(work_id)
-            work_hits = work_candidates(item, recordings, work_id)
-            if total > len(recordings):
-                work_note = f"work has {total} recordings, only {len(recordings)} checked (max_work_recordings)"
+        try:
+            rec, isrc_hits = ({}, []) if unlinked else self._isrc_hits(item.mb_trackid)
+            if work_id and not unlinked:
+                recordings, total = self._work_recordings(work_id)
+                work_hits = work_candidates(item, recordings, work_id)
+                if total > len(recordings):
+                    work_note = f"work has {total} recordings, only {len(recordings)} checked (max_work_recordings)"
+            own = self._lookup(item.mb_trackid, strict=True) if unlinked else rec
+        except LookupFailed:
+            totals["failed"] += 1  # incomplete evidence: no class, the next run tries again
+            return
         klass = evidence_class(item, rec, isrc_hits, found, unlinked, work_hits)
         totals[klass] += 1
         if klass not in LISTED and not (show_all and klass == "B2"):
             return
-        own = self._lookup(item.mb_trackid) if unlinked else rec
         self._header(klass, item, *case_of(unlinked, own.get("disambiguation") or ""))
         for hit in isrc_hits[:3]:
             ui.print_(f"    same ISRC: {hit.get('first_release_date') or '?'}  "
@@ -837,20 +1036,30 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             ui.print_(f"    work: https://musicbrainz.org/work/{work_id}" + (f"  ({work_note})" if work_note else ""))
 
     def _duplicate_links(self, item, totals: dict) -> None:
-        targets = duplicates_of(self._lookup(item.mb_trackid))
+        try:
+            targets = duplicates_of(self._lookup(item.mb_trackid, strict=True))
+        except LookupFailed:
+            totals["failed"] += 1
+            return
         if not targets:
             return
         totals["M"] += 1
         self._header("M", item, "two entries of the same recording, only linked instead of merged",
-                     "check a merge (into the older recording), only if identical – the relationship is deprecated "
+                     "check a merge (into the older recording), only if identical - the relationship is deprecated "
                      "at MusicBrainz; after the merge the normal first release date is right")
         for target in targets[:3]:
             ui.print_(f"    earlier copy: https://musicbrainz.org/recording/{target}")
 
     def _status(self, item, totals: dict) -> None:
-        releases = self._releases(item.mb_trackid)
-        if releases is None:
+        try:
+            releases = self._releases(item.mb_trackid)
+        except LookupFailed:
             totals["failed"] += 1
+            return
+        if releases is None:
+            totals["too_many_releases"] += 1
+            ui.print_(f"[S?] {item.artist} - {item.title}  [{item.album}]  more than 300 releases at MusicBrainz, "
+                      f"status not checked  https://musicbrainz.org/recording/{item.mb_trackid}")
             return
         hint = status_hint(item.get(DATE_FIELD), releases)
         if hint is None:
@@ -870,7 +1079,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         from beets.util import syspath
         from mediafile import MediaFile, UnreadableFileError
 
-        fields = (*STORED_FIELDS, *COMPUTED_YEARS)
+        fields = (*STORED_FIELDS, *COMPUTED_YEARS, PENDING_FIELD)
         totals = {"tracks": 0, "fields_removed": 0, "tags_removed": 0, "errors": 0}
         for item in lib.items(query):
             totals["tracks"] += 1
@@ -886,7 +1095,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 continue
             totals["fields_removed"] += bool(stored)
             totals["tags_removed"] += bool(tagged)
-            ui.print_(f"{item.artist} - {item.title}: fields {', '.join(stored) or '–'}; tags {', '.join(tagged) or '–'}")
+            ui.print_(f"{item.artist} - {item.title}: fields {', '.join(stored) or '-'}; tags {', '.join(tagged) or '-'}")
             if pretend:
                 continue
             if tagged:

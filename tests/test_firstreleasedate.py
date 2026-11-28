@@ -228,8 +228,8 @@ def plugin_with(api=None, **config):
     plugin = the_plugin()
     for key, value in {"follow_versions": "compilations", "max_work_recordings": 200, **config}.items():
         plugin.config[key] = value
-    plugin._lookups, plugin._works, plugin._clear_tags = {}, {}, {}
-    for replaced in ("_lookup", "wants_versions"):  # replaced by an earlier test
+    plugin._lookups, plugin._works = {}, {}
+    for replaced in ("_lookup", "wants_versions", "_mb"):  # replaced by an earlier test
         plugin.__dict__.pop(replaced, None)
     plugin._api = api or FakeAPI()
     return plugin
@@ -532,7 +532,7 @@ def test_failed_musicbrainz_request_never_removes_stored_originals():
     item.update({fr.ORIG_DATE_FIELD: "1983-08-22", fr.ORIG_ID_FIELD: "mama1983"})
     plugin.imported(None, Task([item], [TrackInfo(title="t", **{fr.DATE_FIELD: "2007-10-01"})]))
     assert item[fr.ORIG_DATE_FIELD] == "1983-08-22" and item[fr.ORIG_ID_FIELD] == "mama1983"
-    assert id(item) not in plugin._clear_tags  # no tag deletion on the next write
+    assert fr.PENDING_FIELD not in item.keys()  # no tag deletion on the next write
 
 
 def test_removed_date_is_also_removed_from_the_file(lib, tmp_path):
@@ -555,3 +555,310 @@ def test_tags_of_untouched_items_are_never_deleted():
     tags = {"title": "t"}
     plugin.writing(item=BeetsItem(title="t"), path=b"/x", tags=tags)  # e.g. a Picard tag, never removed by us
     assert tags == {"title": "t"}
+
+
+# --- second review 2026-11-28 ------------------------------------------------------------------------------------------
+
+import os  # noqa: E402
+
+from beets import config as beets_config  # noqa: E402
+from beets import plugins as beets_plugins  # noqa: E402
+from beets.autotag import AlbumMatch, Recommendation  # noqa: E402
+from beets.autotag.distance import Distance  # noqa: E402
+from beets.importer import tasks as import_tasks  # noqa: E402
+from beets.test.helper import ImportSessionFixture  # noqa: E402
+from mediafile import UnreadableFileError  # noqa: E402
+
+IMPORT_CONFIG = {"autotag": True, "copy": False, "move": False, "link": False, "hardlink": False, "reflink": False,
+                 "write": True, "resume": False, "incremental": False, "quiet": True, "timid": False,
+                 "singletons": False, "group_albums": False, "from_scratch": False, "pretend": False}
+
+
+@pytest.fixture
+def run_import(lib, monkeypatch):
+    """Run beets' real import pipeline (read/query tasks, apply, add with its re-import bookkeeping, plugin stages,
+    write) with a prepared MusicBrainz match instead of a search - no network."""
+    plugin = plugin_with(follow_versions="no")
+    saved = {key: beets_config["import"][key].get() for key in [*IMPORT_CONFIG, "delete"]}
+    threaded = beets_config["threaded"].get()
+    for key, value in IMPORT_CONFIG.items():
+        beets_config["import"][key] = value
+    beets_config["threaded"] = False
+    monkeypatch.setattr(beets_plugins, "_instances", [plugin])  # import stages come from the loaded plugins
+
+    def run(info, paths=None, query=None):
+        def tag_album(source, *args, **kwargs):
+            plugin.checked(info)  # albuminfo_received
+            return [AlbumMatch(Distance(), info, dict(zip(source.items, info.tracks)))], Recommendation.strong
+
+        monkeypatch.setattr(import_tasks, "tag_album", tag_album)
+        ImportSessionFixture(lib, None, paths, query).run()
+        return lib.items().get()
+
+    yield run
+    for key, value in saved.items():
+        beets_config["import"][key] = value
+    beets_config["threaded"] = threaded
+
+
+def release_info(date=None, source="MusicBrainz"):
+    track = TrackInfo(title="Song", track_id="newrec", release_track_id="newtrack", index=1, medium=1,
+                      medium_index=1, length=0.1)
+    if date:
+        track[fr.DATE_FIELD] = date
+    return AlbumInfo(tracks=[track], album="Hits", album_id="newrel", artist="Artist", artist_id="a", va=True,
+                     year=2000, original_year=2000, data_source=source)
+
+
+def library_track(lib, tmp_path):
+    """A track imported earlier: date, suspect mark and version source in the database, tags in the file."""
+    folder = tmp_path / "album"
+    folder.mkdir()
+    item = BeetsItem.from_path(str(wav(folder / "01.wav")))
+    item.update({"title": "Song", "artist": "Artist", "album": "Hits", "mb_trackid": "oldrec",
+                 "mb_albumid": "oldrel", "data_source": "MusicBrainz", fr.DATE_FIELD: "1999", fr.SUSPECT_FIELD: 1,
+                 fr.ORIG_DATE_FIELD: "1990", fr.ORIG_ID_FIELD: "src"})
+    lib.add_album([item])
+    item.write()
+    assert file_tags(item) == ("1999", "1990")
+    return item, os.fsencode(str(folder))
+
+
+def file_tags(item):
+    media = MediaFile(item.path)
+    return media.recording_first_release_date, media.original_recording_first_release_date
+
+
+@pytest.mark.parametrize("mode", ["import -L", "same path again"])
+@pytest.mark.parametrize("date", ["1971", None])
+def test_reimport_through_the_pipeline_takes_new_values_and_removals(lib, tmp_path, run_import, mode, date):
+    # review: beets' reimport_metadata() copied the old flexible fields back after import_task_apply - new values
+    # and removals were undone in the database
+    _, folder = library_track(lib, tmp_path)
+    info = release_info(date)
+    new = run_import(info, query=[]) if mode == "import -L" else run_import(info, paths=[folder])
+    assert len(lib.items()) == 1 and new.mb_trackid == "newrec"
+    assert new.get(fr.DATE_FIELD) == date
+    assert fr.SUSPECT_FIELD not in new.keys()  # 1971 is no doubtful date on a 2000 compilation; None: no date
+    assert fr.ORIG_DATE_FIELD not in new.keys() and fr.ORIG_ID_FIELD not in new.keys()  # follow_versions: no
+    assert file_tags(new) == (date, None)
+    assert fr.PENDING_FIELD not in new.keys()  # the write succeeded
+
+
+def test_reimport_with_another_data_source_removes_musicbrainz_values(lib, tmp_path, run_import):
+    # review: an item re-matched from MusicBrainz to Discogs kept this plugin's (stale) MusicBrainz values
+    _, folder = library_track(lib, tmp_path)
+    new = run_import(release_info(source="Discogs"), paths=[folder])
+    assert new.data_source == "Discogs"
+    assert not any(field in new.keys() for field in fr.STORED_FIELDS)
+    assert file_tags(new) == (None, None)
+
+
+def test_fresh_discogs_import_keeps_a_picard_tag(tmp_path, run_import):
+    folder = tmp_path / "album"
+    folder.mkdir()
+    media = MediaFile(str(wav(folder / "01.wav")))
+    media.recording_first_release_date = "1984"  # written by Picard
+    media.save()
+    new = run_import(release_info(source="Discogs"), paths=[os.fsencode(str(folder))])
+    assert new.get(fr.DATE_FIELD) == "1984" and file_tags(new) == ("1984", None)
+
+
+def test_fill_maps_tracks_like_mbsync_and_never_empties_an_unmatched_track(lib, tmp_path, monkeypatch):
+    # review: a track whose release track id is not (or no longer) on the release counted as "no date" - its date
+    # and tag were deleted
+    moved = BeetsItem(title="a", mb_trackid="rec1", mb_releasetrackid="OLDTRACK", **{fr.DATE_FIELD: "1973-03-01"})
+    copy2 = BeetsItem(title="b", mb_trackid="twice", disc=1, track=2, **{fr.DATE_FIELD: "1970"})
+    gone = BeetsItem(title="c", mb_trackid="rec9", **{fr.DATE_FIELD: "1972"})
+    items = [moved, copy2, gone]
+    for number, item in enumerate(items):
+        item.path = os.fsencode(str(wav(tmp_path / f"{number}.wav")))
+        item.update({"mb_albumid": "rel", "data_source": "MusicBrainz"})
+    lib.add_album(items)
+    for item in items:
+        item.write()
+    tracks = [TrackInfo(title="a", track_id="rec1", release_track_id="NEWTRACK", **{fr.DATE_FIELD: "1973-03-01"}),
+              TrackInfo(title="b", track_id="twice", release_track_id="t1", medium=1, medium_index=1),
+              TrackInfo(title="b", track_id="twice", release_track_id="t2", medium=1, medium_index=2,
+                        **{fr.DATE_FIELD: "1971"})]
+    info = AlbumInfo(tracks=tracks, album_id="rel", year=1973, original_year=1973, va=False,
+                     data_source="MusicBrainz")
+    monkeypatch.setattr(fr.metadata_plugins, "album_for_id", lambda *a: info)
+    totals = plugin_with(follow_versions="no").fill(lib, [], pretend=False)
+    assert {i.title: i.get(fr.DATE_FIELD) for i in lib.items()} == {"a": "1973-03-01", "b": "1971", "c": "1972"}
+    assert totals["unmatched"] == 1 and totals["changed"] == 1  # b: the copy on disc 1, track 2
+    assert file_tags(lib.items("title:c").get())[0] == "1972"
+
+
+def test_mbsync_drops_values_the_new_data_no_longer_has(lib):
+    # review: mbsync only applies values that exist - a suspect mark and an original date contradicted by the new
+    # (merged, earlier) date stayed, and the player showed the "original" 1990 instead of 1973
+    plugin = plugin_with()
+    merged = BeetsItem(title="t", mb_trackid="r", mb_releasetrackid="rt", data_source="MusicBrainz")
+    merged.update({fr.DATE_FIELD: "2000", fr.SUSPECT_FIELD: 1, fr.ORIG_DATE_FIELD: "1990", fr.ORIG_ID_FIELD: "x"})
+    dropped = BeetsItem(title="u", mb_trackid="q", mb_releasetrackid="qt", data_source="MusicBrainz")
+    dropped[fr.DATE_FIELD] = "1999"
+    lib.add_album([merged, dropped])
+    tracks = [TrackInfo(title="t", track_id="r", release_track_id="rt", **{fr.DATE_FIELD: "1973"}),
+              TrackInfo(title="u", track_id="q", release_track_id="qt", **{fr.DATE_FIELD: "2005"})]
+    info = AlbumInfo(tracks=tracks, va=True, year=2000, original_year=2000, data_source="MusicBrainz",
+                     album_id="a")
+    plugin.checked(info)  # albuminfo_received: 2005 is later than the release -> dropped
+    AlbumMatch(Distance(), info, {merged: tracks[0], dropped: tracks[1]}).apply_metadata(from_scratch=False)
+    assert {f: merged.get(f) for f in fr.STORED_FIELDS if merged.get(f)} == {fr.DATE_FIELD: "1973"}
+    assert dropped.get(fr.DATE_FIELD) is None
+    assert fr.pending_tags(merged) == {fr.ORIG_DATE_FIELD} and fr.pending_tags(dropped) == {fr.DATE_FIELD}
+
+
+def test_import_candidates_are_not_touched_by_the_mbsync_check():
+    plugin_with()
+    item = BeetsItem(title="t", mb_trackid="r", data_source="MusicBrainz", **{fr.DATE_FIELD: "1999"})  # not stored
+    info = AlbumInfo(tracks=[TrackInfo(title="t", track_id="r")], data_source="MusicBrainz", album_id="a")
+    AlbumMatch(Distance(), info, {item: info.tracks[0]})
+    assert item[fr.DATE_FIELD] == "1999"
+
+
+@pytest.mark.parametrize("own, original, earlier", [
+    ("2007-04-02", "1980-03-28", True), ("1980-05-01", "1980", False), ("1980", "1980", False),
+    ("1979", "1980", False), (None, "1980", False), ("1981", "1980", True),
+])
+def test_an_original_must_be_strictly_earlier_than_the_own_date(own, original, earlier):
+    assert fr.original_is_earlier(own, original) is earlier
+
+
+def test_original_not_earlier_than_the_own_date_is_never_stored_or_written(lib, tmp_path):
+    plugin = plugin_with(follow_versions="all")
+    plugin._mb = lambda: (_ for _ in ()).throw(OSError("MusicBrainz not reachable"))  # keeps the stored original
+    item = BeetsItem(title="t", mb_trackid="rec", data_source="MusicBrainz", comp=True,
+                     path=os.fsencode(str(wav(tmp_path / "a.wav"))))
+    item.update({fr.DATE_FIELD: "2007", fr.ORIG_DATE_FIELD: "1990", fr.ORIG_ID_FIELD: "src"})
+    lib.add(item)
+    totals = {"tracks": 0, "changed": 0, "no_date": 0, "suspect": 0, "original": 0}
+    plugin._apply(item, {fr.DATE_FIELD: "1985"}, totals, pretend=False)  # MusicBrainz now: 1985 (merged)
+    fresh = lib.get_item(item.id)
+    assert fresh[fr.DATE_FIELD] == "1985" and fr.ORIG_DATE_FIELD not in fresh.keys() and totals["original"] == 0
+    assert file_tags(fresh) == ("1985", None)
+    # and a value that slipped into the database (e.g. by hand) never reaches the file
+    fresh[fr.ORIG_DATE_FIELD] = "1985"
+    fresh.write()
+    assert file_tags(fresh) == ("1985", None)
+
+
+def test_no_original_without_an_own_date():
+    # review: with an unknown own date any source date was taken - even one later than the release you own
+    data = {"remix": {"first_release_date": None, "recording_relations": [rel("remix", "src")]},
+            "src": {"first_release_date": "2015"}}
+    asked = []
+    assert fr.find_original(lambda rid: asked.append(rid) or data.get(rid), "remix", None) is None
+    assert asked == []  # not even a request
+
+
+def test_write_deletes_only_the_tag_this_plugin_removed(tmp_path):
+    # review: the write listener deleted every plugin tag the item lacked - a Picard RECORDING_FIRSTRELEASEDATE too
+    plugin = plugin_with()
+    path = wav(tmp_path / "c.wav")
+    media = MediaFile(str(path))
+    media.recording_first_release_date = "1984"  # Picard
+    media.original_recording_first_release_date = "1980"
+    media.save()
+    item = BeetsItem(path=os.fsencode(str(path)), title="x")
+    item[fr.ORIG_DATE_FIELD] = "1980"
+    plugin._remove(item, [fr.ORIG_DATE_FIELD])
+    item.write()
+    assert file_tags(item) == ("1984", None)
+    assert fr.PENDING_FIELD not in item.keys()
+
+
+def test_failed_write_keeps_the_tag_removal_pending_until_a_write_succeeds(lib, tmp_path, monkeypatch):
+    # review: a locked file (or import.write: no) left the removed tag in the file for good; later refreshes saw
+    # database == MusicBrainz and never tried again
+    plugin = plugin_with(follow_versions="no")
+    item = BeetsItem(title="t", mb_trackid="rec", mb_releasetrackid="rt", mb_albumid="rel", data_source="MusicBrainz",
+                     path=os.fsencode(str(wav(tmp_path / "a.wav"))), **{fr.DATE_FIELD: "1999"})
+    lib.add_album([item])
+    item.write()
+    original_save = MediaFile.save
+
+    def locked(self, **kwargs):
+        raise UnreadableFileError(self.filename, "locked")
+
+    monkeypatch.setattr(MediaFile, "save", locked)
+    info = AlbumInfo(tracks=[TrackInfo(title="t", track_id="rec", release_track_id="rt")], album_id="rel", va=False,
+                     data_source="MusicBrainz")  # MusicBrainz no longer has a date
+    monkeypatch.setattr(fr.metadata_plugins, "album_for_id", lambda *a: info)
+    plugin.fill(lib, [], pretend=False)
+    stored = lib.get_item(item.id)
+    assert fr.DATE_FIELD not in stored.keys() and file_tags(stored)[0] == "1999"  # file locked
+    assert fr.pending_tags(stored) == {fr.DATE_FIELD}  # remembered in the database, not only in memory
+    monkeypatch.setattr(MediaFile, "save", original_save)
+    totals = plugin.fill(lib, [], pretend=False)  # database == MusicBrainz, but the removal is still pending
+    stored = lib.get_item(item.id)
+    assert totals["tag_retry"] == 1 and totals["changed"] == 0
+    assert file_tags(stored)[0] is None and fr.PENDING_FIELD not in stored.keys()
+    assert "tag_retry" not in plugin.fill(lib, [], pretend=False)  # idempotent
+
+
+class FailingAPI(FakeAPI):
+    """FakeAPI whose requests fail for the given kinds ("get_recording" or a resource such as "isrc")."""
+
+    def __init__(self, fail=(), **kwargs):
+        super().__init__(**kwargs)
+        self.fail = set(fail)
+
+    def get_recording(self, rid, includes=None):
+        if "get_recording" in self.fail:
+            raise OSError("503")
+        return super().get_recording(rid, includes)
+
+    def _get_resource(self, resource, includes=None, **kwargs):
+        if resource.split("/")[0] in self.fail:
+            raise OSError("503")
+        return super()._get_resource(resource, includes, **kwargs)
+
+
+@pytest.mark.parametrize("fail", ["isrc", "recording", "get_recording"])
+def test_candidates_count_failed_lookups(lib, fail):
+    # review: a failed ISRC/work/recording lookup looked like "no evidence" (class D, or nothing at all)
+    compilation_track(lib)
+    api = FailingAPI(fail=[fail], works={"w1": WORK}, recordings={"own": {"isrcs": ["SEAYD7415011"]}})
+    totals = plugin_with(api).worklist(lib, [])
+    assert totals["failed"] >= 1 and totals["D"] == 0 and totals["W"] == 0
+
+
+def test_failed_work_lookups_are_not_cached():
+    api = FailingAPI(fail=["recording"], works={"w1": WORK})
+    plugin = plugin_with(api)
+    with pytest.raises(fr.LookupFailed):
+        plugin._work_recordings("w1")
+    api.fail.clear()
+    assert len(plugin._work_recordings("w1")[0]) == len(WORK)
+
+
+def test_recordings_with_too_many_releases_are_reported_separately(lib, capsys):
+    item = BeetsItem(title="Song", artist="Artist", album="LP", mb_trackid="rec", original_year=1982,
+                     data_source="MusicBrainz", path=b"/x.flac", **{fr.DATE_FIELD: "1981"})
+    lib.add_album([item])
+    many = [release(f"r{i}", "Official", "1990") for i in range(350)]
+    totals = plugin_with(FakeAPI(releases={"rec": many})).worklist(lib, [])
+    assert totals["too_many_releases"] == 1 and totals["failed"] == 0
+    assert "more than 300 releases" in capsys.readouterr().out
+
+
+def test_console_output_has_no_en_dash(lib, capsys, monkeypatch):
+    # review: "–" shows as "?" on Windows consoles
+    compilation_track(lib)
+    plugin_with(FakeAPI(works={"w1": WORK}, recordings={"own": LEGACY["later_copy"]})).worklist(lib, [])
+    for album_ in lib.albums():
+        album_.mb_albumid = "x"
+        album_.store()
+    info = AlbumInfo(tracks=[TrackInfo(title="Song", track_id="own")], album_id="x", data_source="MusicBrainz")
+    monkeypatch.setattr(fr.metadata_plugins, "album_for_id", lambda *a: info)
+    plugin_with(follow_versions="no").fill(lib, [], pretend=True)
+    out = capsys.readouterr().out
+    assert "[W]" in out and "[M]" in out and "2000 -> -" in out
+    assert "–" not in out and "…" not in out
+    printed = [*fr.EVIDENCE_LABELS.values(),
+               *(text for unlinked in (True, False) for disambiguation in ("2011 remaster", "radio edit", "remix", "")
+                 for text in fr.case_of(unlinked, disambiguation))]
+    assert not [text for text in printed if "–" in text or "…" in text]
+
