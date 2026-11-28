@@ -1,18 +1,33 @@
-"""Tests für firstreleasedate: Datum übernehmen, Unmögliches verwerfen, Zweifelhaftes markieren.
+"""Tests for firstreleasedate: take the date over, drop the impossible, mark the doubtful.
 
-Lauf: `pip install -e .[dev]` und dann `python -m pytest` (ohne Netz, ohne eigene Library;
-`tests/conftest.py` setzt ein leeres, temporäres BEETSDIR).
+Run: `pip install -e .[dev]`, then `python -m pytest` (no network, no music library of your own;
+`tests/conftest.py` sets an empty temporary BEETSDIR).
 """
+
+import wave
 
 import pytest
 from beets.autotag.hooks import AlbumInfo, TrackInfo
+from beets.library import Item as BeetsItem
+from beets.library import Library
+from mediafile import MediaFile
 
 from beetsplug import firstreleasedate as fr
 
 
+def the_plugin():
+    global _PLUGIN
+    if _PLUGIN is None:
+        _PLUGIN = fr.FirstReleaseDatePlugin()
+    return _PLUGIN
+
+
+_PLUGIN = None
+
+
 @pytest.mark.parametrize("raw, expected", [
     ("1984-11-13", (1984, 11, 13)), ("1985-07", (1985, 7, 0)), ("1985", (1985, 0, 0)),
-    ("", None), (None, None), ("1850", None), ("1984-13", None), ("irgendwas", None),
+    ("", None), (None, None), ("1850", None), ("1984-13", None), ("whatever", None),
 ])
 def test_parse_date(raw, expected):
     assert fr.parse_date(raw) == expected
@@ -22,7 +37,7 @@ def test_extract_takes_the_musicbrainz_field_and_nothing_else():
     assert fr.FirstReleaseDatePlugin.extract({"first_release_date": "1984-11-13", "title": "x"}) == {
         fr.DATE_FIELD: "1984-11-13"}
     assert fr.FirstReleaseDatePlugin.extract({"first_release_date": "1985"}) == {fr.DATE_FIELD: "1985"}
-    assert fr.FirstReleaseDatePlugin.extract({"title": "ohne Datum"}) == {}
+    assert fr.FirstReleaseDatePlugin.extract({"title": "no date"}) == {}
     assert fr.FirstReleaseDatePlugin.extract(None) == {}
 
 
@@ -44,16 +59,16 @@ def test_compilation_keeps_song_dates_and_marks_the_doubtful():
     info = album("1973-03-08", "2000", "2003", va=True)
     fr.check_album(info)
     assert fields(info.tracks[0]) == {fr.DATE_FIELD: "1973-03-08"}
-    assert fields(info.tracks[1])[fr.SUSPECT_FIELD] == 1  # = Jahr des Samplers: vermutlich nicht zusammengeführt
-    assert fields(info.tracks[2]) == {}  # nach dem eigenen Release: unmöglich
+    assert fields(info.tracks[1])[fr.SUSPECT_FIELD] == 1  # = year of the compilation: probably not merged
+    assert fields(info.tracks[2]) == {}  # after the release itself: impossible
 
 
 def test_normal_album_drops_dates_after_the_original_album():
     info = album("1983-05-21", "1973", "1972", year=1993, original=1973, va=False)
     fr.check_album(info)
-    assert fields(info.tracks[0]) == {}  # CD-Track „erst“ 1983 → Rückfall auf das Originalalbum
+    assert fields(info.tracks[0]) == {}  # CD track "first" released 1983 → fall back to the original album
     assert fields(info.tracks[1])[fr.DATE_FIELD] == "1973"
-    assert fields(info.tracks[2])[fr.DATE_FIELD] == "1972"  # Single vor dem Album: bleibt
+    assert fields(info.tracks[2])[fr.DATE_FIELD] == "1972"  # single before the album: kept
 
 
 def test_month_precision_counts_as_possibly_the_same_day():
@@ -99,10 +114,10 @@ def test_candidates_need_same_title_earlier_date_and_similar_length():
 
 
 def test_case_of_follows_the_musicbrainz_rules():
-    assert "Zusammenführen" in fr.case_of(True, "2011 remaster")[1]
+    assert "merge" in fr.case_of(True, "2011 remaster")[1]
     assert "edit of" in fr.case_of(True, "radio edit")[1]
     assert "remix of" in fr.case_of(True, "2007 remix")[1]
-    assert "NUR wenn identisch" in fr.case_of(False, "")[1]
+    assert "ONLY if identical" in fr.case_of(False, "")[1]
 
 
 def rel(kind, target, direction="forward"):
@@ -121,13 +136,13 @@ DATA = {
 
 def test_find_original_follows_remix_and_edit_links_to_the_earliest_source():
     assert fr.find_original(DATA.get, "remix2007", (2007, 4, 2)) == ("orig", "1980-03-28")
-    assert fr.find_original(DATA.get, "radioedit", (1999, 0, 0)) == ("orig", "1980-03-28")  # zwei Schritte
+    assert fr.find_original(DATA.get, "radioedit", (1999, 0, 0)) == ("orig", "1980-03-28")  # two hops
 
 
 def test_find_original_ignores_other_links_backward_links_and_later_sources():
-    assert fr.find_original(DATA.get, "orig", (1980, 3, 28)) is None  # Rückrichtung = „hat Remix“
+    assert fr.find_original(DATA.get, "orig", (1980, 3, 28)) is None  # backward = "has a remix"
     assert fr.find_original(DATA.get, "live", (1990, 0, 0)) is None
-    assert fr.find_original(DATA.get, "loop_a", (2001, 0, 0)) is None  # Quelle später, Schleife endet
+    assert fr.find_original(DATA.get, "loop_a", (2001, 0, 0)) is None  # source is later, the loop ends
     assert fr.find_original(lambda rid: None, "x", None) is None
 
 
@@ -159,7 +174,7 @@ def test_years_are_computed_from_the_dates():
     assert fr.year_of("1984-11-13") == 1984 and fr.year_of("1985") == 1985
     assert fr.year_of(None) == 0 and fr.year_of("") == 0
     assert fr.YearType().format(0) == "" and fr.YearType().format(1984) == "1984"
-    plugin = fr.FirstReleaseDatePlugin()
+    plugin = the_plugin()
     item = {fr.DATE_FIELD: "1980-03-28", fr.ORIG_DATE_FIELD: "1975"}
     assert plugin.template_fields[fr.YEAR_FIELD](Item(item)) == 1980
     assert plugin.template_fields[fr.ORIG_YEAR_FIELD](Item(item)) == 1975
@@ -171,8 +186,359 @@ def test_evidence_classes_are_honest():
     assert fr.evidence_class(item, {}, [{"first_release_date": "1985"}], [], False) == "A"
     assert fr.evidence_class(item, {}, [], [("x", "1985", 1, "")], False) == "B1"
     assert fr.evidence_class(item, {}, [], [("x", "1985", 4, "")], False) == "B2"
-    assert fr.evidence_class(item, {}, [], [("x", "2019-05", 0, "")], False) == "E"  # Vorab-Single
+    assert fr.evidence_class(item, {}, [], [("x", "2019-05", 0, "")], False) == "E"  # single ahead of the album
     assert fr.evidence_class(item, {}, [], [], False) == "D"
     assert fr.evidence_class(Item(title="Song (live)", **{fr.DATE_FIELD: "2019"}), {}, [], [("x", "1985", 1, "")],
                              False) == "C"
     assert fr.evidence_class(item, {}, [], [], True) == "V"
+
+
+# --- 0.2.0 -----------------------------------------------------------------------------------------------------------
+
+class FakeAPI:
+    """Stand-in for beets' MusicBrainz client: counts requests, returns prepared answers, never uses the network."""
+
+    def __init__(self, recordings=None, works=None, releases=None, searches=None):
+        self.recordings, self.works = recordings or {}, works or {}
+        self.releases, self.searches = releases or {}, searches or {}
+        self.calls = []
+
+    def get_recording(self, rid, includes=None):
+        self.calls.append(("recording", rid))
+        return self.recordings.get(rid, {})
+
+    def search(self, entity, filters, limit=None):
+        self.calls.append(("search", filters.get("recording")))
+        return self.searches.get(filters.get("recording"), [])
+
+    def _get_resource(self, resource, includes=None, **kwargs):
+        self.calls.append((resource, kwargs.get("work") or kwargs.get("recording"), kwargs.get("offset")))
+        offset, limit = kwargs.get("offset", 0), kwargs.get("limit", 25)
+        if resource == "recording":
+            data = self.works.get(kwargs["work"], [])
+            return {"recording_count": len(data), "recordings": data[offset:offset + limit]}
+        if resource == "release":
+            data = self.releases.get(kwargs["recording"], [])
+            return {"release_count": len(data), "releases": data[offset:offset + limit]}
+        return {}
+
+
+def plugin_with(api=None, **config):
+    """There is only one plugin instance (beets registers its tag fields globally); configured afresh per test."""
+    plugin = the_plugin()
+    for key, value in {"follow_versions": "compilations", "max_work_recordings": 200, **config}.items():
+        plugin.config[key] = value
+    plugin._lookups, plugin._works, plugin._clear_tags = {}, {}, {}
+    for replaced in ("_lookup", "wants_versions"):  # replaced by an earlier test
+        plugin.__dict__.pop(replaced, None)
+    plugin._api = api or FakeAPI()
+    return plugin
+
+
+@pytest.fixture
+def lib(tmp_path):
+    return Library(str(tmp_path / "library.db"), str(tmp_path))
+
+
+def wav(path):
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(8000)
+        out.writeframes(b"\0\0" * 800)
+    return path
+
+
+class Task:
+    def __init__(self, items, tracks):
+        self.is_album, self.items = True, items
+        self.match = type("Match", (), {"mapping": dict(zip(items, tracks))})()
+
+
+# 1. other data sources (Discogs & co. also store their ids in mb_trackid/mb_albumid)
+
+@pytest.mark.parametrize("source, expected", [
+    ("MusicBrainz", True), ("musicbrainz", True), ("MusicBrainzPseudoRelease", True), ("", True), (None, True),
+    ("Discogs", False), ("Spotify", False), ("Deezer", False),
+])
+def test_only_musicbrainz_matches_count(source, expected):
+    assert fr.from_musicbrainz({"data_source": source}) is expected
+
+
+def test_discogs_ids_are_never_sent_to_musicbrainz():
+    plugin = plugin_with(follow_versions="all")
+    plugin._lookup = lambda rid: pytest.fail(f"MusicBrainz request for {rid}")
+    discogs = Item(mb_trackid="123456", data_source="Discogs", **{fr.DATE_FIELD: "1999"})
+    assert plugin.original_fields(discogs) == {}
+
+
+def test_import_leaves_discogs_items_alone():
+    plugin = plugin_with(follow_versions="all")
+    plugin._lookup = lambda rid: pytest.fail(f"MusicBrainz request for {rid}")
+    item = BeetsItem(mb_trackid="123456", data_source="Discogs", title="t")
+    item[fr.DATE_FIELD] = "1984"  # e.g. from a Picard tag in the file
+    plugin.imported(None, Task([item], [TrackInfo(title="t")]))
+    assert item[fr.DATE_FIELD] == "1984"
+
+
+def test_fill_skips_albums_from_other_sources(lib, monkeypatch):
+    monkeypatch.setattr(fr.metadata_plugins, "album_for_id", lambda *a: pytest.fail("request for another data source"))
+    album = lib.add_album([BeetsItem(title="t", mb_albumid="999", mb_trackid="1", path=b"/x.flac")])
+    album.data_source = "Discogs"
+    album.store()
+    totals = plugin_with().fill(lib, [], pretend=True)
+    assert totals["other_source"] == 1 and totals["albums"] == 0
+
+
+# 2. compilations: the same as OR later than the compilation's own first release date → suspect
+
+def test_compilation_marks_same_or_later_dates_with_partial_precision():
+    info = album("2000", "2000-05-12", "2000-08", "2000-03-01", "1999-12", year=2001, original=2000)
+    info.original_month, info.original_day = 5, 12
+    fr.check_album(info)
+    marks = [t.get(fr.SUSPECT_FIELD) for t in info.tracks]
+    # "2000" may be 12 May, "2000-08" came later (only on this edition) – both doubtful
+    assert marks == [1, 1, 1, None, None]
+
+
+def test_regular_album_keeps_its_own_rules():
+    info = album("1973", "1973-06", "1974", year=1993, original=1973, va=False)
+    fr.check_album(info)
+    assert [t.get(fr.DATE_FIELD) for t in info.tracks] == ["1973", "1973-06", None]
+    assert all(t.get(fr.SUSPECT_FIELD) is None for t in info.tracks)
+
+
+# 3. deprecated relationship "first track release" (MusicBrainz: identical recordings, merge them)
+
+LEGACY = {
+    "later_copy": {"first_release_date": "1995",
+                   "recording_relations": [rel("first track release", "earliest", "backward")]},
+    "earliest": {"first_release_date": "1979-06", "recording_relations": [rel("first track release", "later_copy")]},
+}
+
+
+def test_first_track_release_is_a_merge_hint_not_a_date_source():
+    # deprecated at MusicBrainz: two entries of one identical recording → merge them there; once merged, the normal
+    # first release date is right. The plugin never takes a date over such a link.
+    assert fr.find_original(LEGACY.get, "later_copy", (1995, 0, 0)) is None
+    assert fr.find_original(LEGACY.get, "earliest", (1979, 6, 0)) is None
+    assert fr.duplicates_of(LEGACY["later_copy"]) == ["earliest"]
+    assert fr.duplicates_of(LEGACY["earliest"]) == []  # forward = "has later copies"
+    assert fr.duplicates_of(DATA["remix2007"]) == []  # a remix is a recording of its own, nothing to merge
+
+
+def test_remaster_link_still_gives_the_original_date():
+    data = {"remaster2011": {"first_release_date": "2011-03", "recording_relations": [rel("remaster", "orig1977")]},
+            "orig1977": {"first_release_date": "1977-02-04"}}
+    assert fr.find_original(data.get, "remaster2011", (2011, 3, 0)) == ("orig1977", "1977-02-04")
+    assert fr.duplicates_of(data["remaster2011"]) == ["orig1977"]  # and it is listed for a merge (class M)
+
+
+def test_recording_linked_as_identical_is_not_flagged_unlinked():
+    copy = {"first_release_date": "2011", "disambiguation": "2011 remaster",
+            "recording_relations": [rel("first track release", "earliest", "backward")]}
+    plugin = plugin_with(FakeAPI(recordings={"copy": copy}), follow_versions="all")
+    assert plugin.original_fields({"mb_trackid": "copy", fr.DATE_FIELD: "2011"}) == {}
+
+
+# 4. work check in --candidates
+
+def work_rec(rid, date, artists=("artist",), attributes=(), length=200000, title="Song", disambiguation="",
+             video=False, work="w1"):
+    return {"id": rid, "title": title, "first_release_date": date, "length": length, "video": video,
+            "disambiguation": disambiguation, "artist_credit": [{"artist": {"id": a}} for a in artists],
+            "work_relations": [{"type": "performance", "direction": "forward", "attributes": list(attributes),
+                                "work": {"id": work}}]}
+
+
+WORK = [
+    work_rec("own", "2000"),
+    work_rec("orig", "1975-03", title="Song (single version)", length=202000),
+    work_rec("live", "1974", attributes=["live"]),
+    work_rec("cover", "1960", artists=("someone",), attributes=["cover"]),
+    work_rec("samecover", "1961", attributes=["cover"]),
+    work_rec("duet", "1976", artists=("artist", "guest")),
+    work_rec("video", "1975", video=True),
+    work_rec("longer", "1977", length=260000),
+    work_rec("later", "2003"),
+    work_rec("partial", "1978", attributes=["partial"]),
+    work_rec("rerecord", "1990", title="Song (Taylor's Version)"),
+    work_rec("demo", "1973", disambiguation="demo"),
+]
+
+
+def suspect_item(**extra):
+    return Item(title="Song", mb_trackid="own", mb_artistid="artist", length=200.0,
+                **{fr.DATE_FIELD: "2000", **extra})
+
+
+def test_work_candidates_only_same_artist_same_kind_of_performance():
+    assert fr.work_candidates(suspect_item(), WORK, "w1") == [("orig", "1975-03", 2, "Song (single version)")]
+
+
+def test_work_candidates_accept_the_same_kind_when_the_track_is_one_too():
+    work = [work_rec("own", "2000", attributes=["live"]), *WORK[1:]]
+    found = [c[0] for c in fr.work_candidates(suspect_item(), work, "w1")]
+    assert "live" in found and "samecover" not in found
+
+
+def test_work_hit_is_its_own_evidence_class():
+    item = suspect_item()
+    assert fr.evidence_class(item, {}, [], [], False, [("orig", "1975-03", 2, "")]) == "W"
+    assert fr.evidence_class(item, {}, [], [("x", "1985", 1, "")], False, [("orig", "1975", 2, "")]) == "B1"
+    assert fr.evidence_class(item, {}, [], [], False, [("pre", "2000-01", 0, "")]) == "E"
+
+
+def test_music_videos_are_no_search_candidates():
+    item = Item(title="Song", mb_trackid="own", mb_artistid="artist", length=200.0, **{fr.DATE_FIELD: "2000"})
+    results = [work_rec("video", "1985", video=True), work_rec("audio", "1985")]
+    assert [c[0] for c in fr.candidates(item, results)] == ["audio"]
+
+
+def test_huge_works_are_capped():
+    api = FakeAPI(works={"w1": [work_rec(f"r{i}", "1990") for i in range(450)]})
+    plugin = plugin_with(api)
+    recordings, total = plugin._work_recordings("w1")
+    assert (len(recordings), total) == (200, 450)
+    assert len(api.calls) == 2  # two pages of 100 – not all 450
+    plugin._work_recordings("w1")
+    assert len(api.calls) == 2  # cached
+    unlimited = plugin_with(FakeAPI(works=api.works), max_work_recordings=0)
+    assert len(unlimited._work_recordings("w1")[0]) == 450
+
+
+def compilation_track(lib, **extra):
+    item = BeetsItem(title="Song", artist="Artist", album="Hits 2000", mb_trackid="own", mb_artistid="artist",
+                     length=200.0, comp=True, mb_workid="w1", data_source="MusicBrainz", path=b"/x.flac")
+    item.update({fr.DATE_FIELD: "2000", fr.SUSPECT_FIELD: 1, **extra})
+    lib.add_album([item])
+    return item
+
+
+def test_worklist_lists_work_evidence_with_links_and_changes_nothing(lib, capsys):
+    item = compilation_track(lib)
+    plugin = plugin_with(FakeAPI(works={"w1": WORK}))
+    totals = plugin.worklist(lib, [])
+    out = capsys.readouterr().out
+    assert totals["W"] == 1
+    assert "[W]" in out and "https://musicbrainz.org/recording/orig" in out and "https://musicbrainz.org/work/w1" in out
+    fresh = lib.get_item(item.id)
+    assert fresh[fr.DATE_FIELD] == "2000" and int(fresh[fr.SUSPECT_FIELD]) == 1
+    assert fr.ORIG_DATE_FIELD not in fresh.keys() and fr.UNLINKED_FIELD not in fresh.keys()
+
+
+def test_worklist_skips_other_sources(lib):
+    compilation_track(lib, data_source="Discogs")
+    api = FakeAPI(works={"w1": WORK})
+    plugin_with(api).worklist(lib, [])
+    assert api.calls == []
+
+
+def test_worklist_lists_deprecated_duplicate_links(lib, capsys):
+    compilation_track(lib, **{fr.ORIG_ID_FIELD: "earliest", fr.ORIG_DATE_FIELD: "1979-06"})
+    plugin = plugin_with(FakeAPI(recordings={"own": LEGACY["later_copy"]}))
+    assert plugin.worklist(lib, [])["M"] == 1
+    assert "https://musicbrainz.org/recording/earliest" in capsys.readouterr().out
+
+
+def test_first_track_release_sets_no_original_but_is_listed_as_class_m(lib, capsys):
+    item = compilation_track(lib)
+    plugin = plugin_with(FakeAPI(recordings={"own": LEGACY["later_copy"], "earliest": LEGACY["earliest"]}))
+    plugin.imported(None, Task([item], [TrackInfo(title="Song", **{fr.DATE_FIELD: "2000", fr.SUSPECT_FIELD: 1})]))
+    assert not any(field in item.keys() for field in fr.ORIG_FIELDS)
+    assert plugin.worklist(lib, [])["M"] == 1
+    out = capsys.readouterr().out
+    assert "[M]" in out and "merge at MusicBrainz" in out and "https://musicbrainz.org/recording/earliest" in out
+
+
+# 5. Bootleg / Promotion / Pseudo-Release as the earliest release (MusicBrainz only leaves out "Cancelled")
+
+def release(rid, status, date=None, events=()):
+    return {"id": rid, "status": status, "date": date, "title": rid,
+            "release_events": [{"date": d} for d in events]}
+
+
+def test_status_hint_when_only_a_bootleg_explains_the_date():
+    releases = [release("boot", "Bootleg", "1981"), release("lp", "Official", "1982-11-30")]
+    earliest, other = fr.status_hint("1981", releases)
+    assert [r["id"] for r in earliest] == ["boot"] and other == "1982-11-30"
+
+
+@pytest.mark.parametrize("releases", [
+    [release("lp", "Official", "1981"), release("boot", "Bootleg", "1983")],  # official release first
+    [release("boot", "Bootleg", "1981"), release("lp", "Official", "1981")],  # just as early: the official one counts
+    [release("lp", "Official", "1982")],  # does not explain the date (list incomplete/outdated)
+    [release("boot", "Bootleg", "1982"), release("lp", "Official", "1983")],  # the 1981 release is missing from the list
+    [release("none", None, "1981")],  # no status: cannot be judged
+])
+def test_no_status_hint_without_clear_evidence(releases):
+    assert fr.status_hint("1981", releases) is None
+
+
+def test_status_hint_reads_release_events_and_ignores_cancelled():
+    releases = [release("promo", "Promotion", "1984-02", events=["1983-12-01"]),
+                release("cancel", "Cancelled", "1980"), release("single", "Official", "1984-01-10")]
+    earliest, other = fr.status_hint("1983-12-01", releases)
+    assert earliest[0]["id"] == "promo" and other == "1984-01-10"
+    # MusicBrainz sorts a missing month/day last: "1983-12-01" is earlier than "1983"
+    assert fr.status_hint("1983-12-01", [release("p", "Promotion", "1983"), *releases]) is not None
+
+
+def test_releases_must_be_complete():
+    many = [release(f"r{i}", "Official", "1990") for i in range(350)]
+    assert plugin_with(FakeAPI(releases={"rec": many}))._releases("rec") is None  # no hint based on half the data
+    assert len(plugin_with(FakeAPI(releases={"rec": many[:150]}))._releases("rec")) == 150
+
+
+def test_status_is_checked_for_tracks_older_than_their_regular_album():
+    assert fr.needs_status_check(Item(original_year=1984, album_id=1, **{fr.DATE_FIELD: "1983-10"}))
+    assert not fr.needs_status_check(Item(original_year=1984, album_id=1, **{fr.DATE_FIELD: "1984-01"}))
+    assert not fr.needs_status_check(Item(original_year=1984, album_id=1, comp=True, **{fr.DATE_FIELD: "1960"}))
+    assert not fr.needs_status_check(Item(original_year=1984, **{fr.DATE_FIELD: "1983"}))  # singleton
+
+
+def test_worklist_prints_status_hint(lib, capsys):
+    item = BeetsItem(title="Song", artist="Artist", album="LP", mb_trackid="rec", original_year=1982,
+                     data_source="MusicBrainz", path=b"/x.flac")
+    item[fr.DATE_FIELD] = "1981"
+    lib.add_album([item])
+    api = FakeAPI(releases={"rec": [release("boot", "Bootleg", "1981"), release("lp", "Official", "1982")]})
+    assert plugin_with(api).worklist(lib, [])["S"] == 1
+    out = capsys.readouterr().out
+    assert "https://musicbrainz.org/release/boot" in out and "Official" not in out
+
+
+# 6. no stale values: re-import and tag in the file
+
+def test_reimport_removes_a_date_the_new_match_does_not_back():
+    plugin = plugin_with(follow_versions="no")
+    item = BeetsItem(title="t", mb_trackid="new", data_source="MusicBrainz")
+    item.update({fr.DATE_FIELD: "1999", fr.SUSPECT_FIELD: 1})  # from the file or an earlier import
+    kept = BeetsItem(title="u", mb_trackid="other", data_source="MusicBrainz")
+    kept[fr.DATE_FIELD] = "1971"
+    tracks = [TrackInfo(title="t"), TrackInfo(title="u", **{fr.DATE_FIELD: "1971"})]
+    plugin.imported(None, Task([item, kept], tracks))
+    assert fr.DATE_FIELD not in item.keys() and fr.SUSPECT_FIELD not in item.keys()
+    assert kept[fr.DATE_FIELD] == "1971"
+
+
+def test_removed_date_is_also_removed_from_the_file(lib, tmp_path):
+    plugin = plugin_with()
+    path = wav(tmp_path / "song.wav")
+    item = BeetsItem.from_path(str(path))
+    lib.add(item)
+    item[fr.DATE_FIELD] = "1984-11-13"
+    item.write()
+    assert MediaFile(str(path)).recording_first_release_date == "1984-11-13"
+    plugin._remove(item, [fr.DATE_FIELD])
+    item.write()
+    assert MediaFile(str(path)).recording_first_release_date is None
+    item.read()  # like `beet update`: nothing comes back
+    assert not item.get(fr.DATE_FIELD)
+
+
+def test_tags_of_untouched_items_are_never_deleted():
+    plugin = plugin_with()
+    tags = {"title": "t"}
+    plugin.writing(item=BeetsItem(title="t"), path=b"/x", tags=tags)  # e.g. a Picard tag, never removed by us
+    assert tags == {"title": "t"}

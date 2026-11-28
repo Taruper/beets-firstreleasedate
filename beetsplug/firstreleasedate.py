@@ -14,10 +14,11 @@ never uses it (beets issue #1498, open since 2015). This plugin takes it over �
                              ----:com.apple.iTunes:RECORDING_FIRSTRELEASEDATE (MP4) – name after MusicBrainz Picard's
                              variable %_recording_firstreleasedate%
 
-Remixes, edits and remasters are separate recordings at MusicBrainz with their own (later) first release date –
-a best-of with 2007 remixes would show 2007 for a 1980 song. MusicBrainz links them to the recording they were made
-from ("remix of", "edit of", "remaster of"). The plugin follows these links (compilations by default) and stores the
-earlier date separately, so the MusicBrainz value of the recording itself stays untouched:
+Remixes and edits are separate recordings at MusicBrainz with their own (later) first release date – a best-of with
+2007 remixes would show 2007 for a 1980 song. MusicBrainz links them to the recording they were made from ("remix
+of", "edit of"; the deprecated "remaster of" links a remaster to the same, earlier recording). The plugin follows
+these links (compilations by default) and stores the earlier date separately, so the MusicBrainz value of the
+recording itself stays untouched:
 
     original_recording_first_release_date / _year   "1980-03-28" – first release of the recording it derives from
     mb_original_recordingid                          MBID of that recording
@@ -25,13 +26,22 @@ earlier date separately, so the MusicBrainz value of the recording itself stays 
     recording_version_unlinked = 1                   the recording calls itself a remix/edit/remaster (MusicBrainz
                                                      disambiguation) but has no such link yet → MusicBrainz work list
 
+The deprecated "first track release" relationship is NOT followed for the date: it links two entries of the same,
+identical recording that should be merged at MusicBrainz. It only shows up in the work list (class M); once the
+entries are merged, the normal first release date is right without any link.
+
 `year`, `original_year` and the standard date tags (DATE/YEAR/ORIGINALDATE) stay exactly as beets writes them.
 Players that should show the song year read ORIGINAL_RECORDING_FIRSTRELEASEDATE, else RECORDING_FIRSTRELEASEDATE
 (Navidrome: Tags.RecordingDate.Aliases in this order – the first alias found wins).
 
+Only tracks matched with MusicBrainz are handled (`data_source` MusicBrainz or empty for old imports): other
+sources (Discogs, Spotify, …) also store their ids in `mb_trackid`/`mb_albumid`, so asking MusicBrainz for them
+would be pointless – their fields and tags are left exactly as they are.
+
 Config (defaults):
     firstreleasedate:
         follow_versions: compilations   # compilations | all | no – one extra MusicBrainz request per track
+        max_work_recordings: 200        # --candidates: scan at most this many recordings of a work (0 = no limit)
 
 Plausibility (never "corrects" anything, only drops impossible values and marks doubtful ones):
     * no date at MusicBrainz           → fields stay empty (player falls back to the album's original date)
@@ -39,20 +49,23 @@ Plausibility (never "corrects" anything, only drops impossible values and marks 
     * normal album (no compilation) and later than the album's first release → dropped: usually the same song as a
       separately listed recording (e.g. a 1993 CD track "first released" 1983); the player falls back to the album's
       original date. Side effect accepted: a bonus track first released on a deluxe edition shows the album year.
-    * compilation and date == the compilation's own first release date → kept, but `recording_first_release_suspect`
-      = 1 (often a recording that is not merged at MusicBrainz yet – a candidate for a MusicBrainz edit)
+    * compilation and date the same as or later than the compilation's own first release date (partial dates count
+      as "could be the same": "2000" vs 2000-05-12) → kept, but `recording_first_release_suspect` = 1 (often a
+      recording that is not merged at MusicBrainz yet – a candidate for a MusicBrainz edit)
+    * a value that is no longer backed by the chosen MusicBrainz match (re-import, refresh) is removed from the
+      database and from the file, so `beet update` cannot bring it back
 
 Commands
     beet firstreleasedate [-n] [QUERY]   fill existing albums: one MusicBrainz lookup per album (beets' rate limit),
                                          tracks matched by release track id; -n only shows what would change
-    beet firstreleasedate --entfernen [-n] [QUERY]
+    beet firstreleasedate --remove [-n] [QUERY]
                                          undo: remove all fields of this plugin from the database AND its tags from
                                          the files (beets' own `modify field!` leaves plugin tags in the files)
-    beet firstreleasedate --kandidaten [QUERY]
-                                         work list for MusicBrainz: for every doubtful track search MusicBrainz for
-                                         the same song by the same artist with an EARLIER first release (same title,
-                                         length within a few seconds) and print both links as evidence for a merge.
-                                         Read-only – never edits MusicBrainz.
+    beet firstreleasedate --candidates [--all] [--status] [QUERY]
+                                         work list for MusicBrainz (read-only, never edits anything): doubtful tracks
+                                         with evidence for an earlier, unmerged recording (same ISRC; same title and
+                                         artist; same work and artist), deprecated duplicate links to merge, and dates
+                                         that only come from a Bootleg/Promotion/Pseudo-Release.
 How it gets the data: event `mb_track_extract` (raw recording data, import + mbsync), checks in `albuminfo_received`,
 version links on `import_task_apply` (after the match is chosen – never for every search candidate).
 """
@@ -79,10 +92,19 @@ ORIG_TAG = "ORIGINAL_RECORDING_FIRSTRELEASEDATE"
 UNLINKED_FIELD = "recording_version_unlinked"
 ORIG_FIELDS = (ORIG_DATE_FIELD, ORIG_ID_FIELD, UNLINKED_FIELD)
 STORED_FIELDS = (DATE_FIELD, SUSPECT_FIELD, *ORIG_FIELDS)
+TAG_FIELDS = (DATE_FIELD, ORIG_DATE_FIELD)
 # the *_year fields are computed from the dates (never stored, so they can never disagree with the date or the file
 # tag, e.g. after `beet update` of a file whose tag another program removed); stored copies came from early versions
 COMPUTED_YEARS = {YEAR_FIELD: DATE_FIELD, ORIG_YEAR_FIELD: ORIG_DATE_FIELD}
-VERSION_LINKS = {"remix", "edit", "remaster"}  # same performance, made later – "forward" = this one is derived
+# recording-recording relationships that lead to an earlier recording whose date is used, as (type, direction seen
+# from the recording looked up). remix/edit: "this recording is a remix/edit of" the target. remaster: deprecated at
+# MusicBrainz but still in old data – the target is the same recording, released earlier.
+SOURCE_LINKS = {("remix", "forward"), ("edit", "forward"), ("remaster", "forward")}
+# deprecated relationships between two entries of the same recording ("if two recordings are identical, please merge
+# them"): only reported in the work list (class M). "first track release" points from the earliest copy to later
+# ones, so from a later copy it is seen "backward". It is never used for the date: the entries should be merged, and
+# after the merge the recording's own first release date is right.
+DUPLICATE_LINKS = {("remaster", "forward"), ("first track release", "backward")}
 MAX_HOPS = 3
 # disambiguation of a version of the same performance ("2007 remix", "radio edit", "2011 remaster", "single mix");
 # deliberately not "live", "re-recorded", "version" alone (often a different performance)
@@ -112,8 +134,17 @@ def earlier_or_same(a: tuple[int, int, int], b: tuple[int, int, int]) -> bool:
     return True
 
 
+def from_musicbrainz(obj) -> bool:
+    """Was this item/album/info matched with MusicBrainz? Empty `data_source` (imports from before beets stored it)
+    counts as MusicBrainz, like beets' own `mbsync`; "MusicBrainzPseudoRelease" (mbpseudo) is MusicBrainz too."""
+    source = obj.get("data_source") if hasattr(obj, "get") else None
+    return not source or str(source).strip().lower().startswith("musicbrainz")
+
+
 def check_album(info) -> None:
     """Drop impossible dates, mark doubtful ones – on the AlbumInfo before it is applied to items."""
+    if not from_musicbrainz(info):
+        return
     release = (int(info.get("year") or 0), int(info.get("month") or 0), int(info.get("day") or 0))
     original = (int(info.get("original_year") or 0), int(info.get("original_month") or 0),
                 int(info.get("original_day") or 0))
@@ -131,14 +162,16 @@ def check_album(info) -> None:
             for field in (DATE_FIELD, SUSPECT_FIELD):
                 track.pop(field, None)
             continue
-        if compilation and original[0] and date == original:
+        # on a compilation a song is normally older than the compilation; "not earlier" (same day, same year with
+        # unknown month, or later – a track that only exists on a later edition) is the doubtful case
+        if compilation and original[0] and earlier_or_same(original, date):
             track[SUSPECT_FIELD] = 1
         else:
             track.pop(SUSPECT_FIELD, None)
 
 
 def _comparable(values: dict) -> dict:
-    """Flex-Felder kommen aus der DB als Text zurück – für den Vergleich alles als Text, leere weglassen."""
+    """Flexible fields come back from the database as text – compare everything as text, leave out empty ones."""
     return {k: str(v) for k, v in values.items() if v not in (None, "", 0)}
 
 
@@ -160,10 +193,20 @@ def format_date(date: tuple[int, int, int]) -> str:
     return f"{year:04d}" + (f"-{month:02d}" if month else "") + (f"-{day:02d}" if month and day else "")
 
 
-def derived_from(recording: dict) -> list[str]:
-    """Recording ids this recording was made from (remix/edit/remaster of), from beets' normalised lookup data."""
+def _linked(recording: dict, links: set[tuple[str, str]]) -> list[str]:
     return [rel["recording"]["id"] for rel in recording.get("recording_relations") or []
-            if rel.get("type") in VERSION_LINKS and rel.get("direction") == "forward" and rel.get("recording")]
+            if (rel.get("type"), rel.get("direction")) in links and rel.get("recording")]
+
+
+def derived_from(recording: dict) -> list[str]:
+    """Recording ids this recording was made from (remix/edit of) or is a remaster of (deprecated), from beets'
+    normalised lookup data – the links whose date is used."""
+    return _linked(recording, SOURCE_LINKS)
+
+
+def duplicates_of(recording: dict) -> list[str]:
+    """Earlier copies of the same recording linked with a deprecated relationship – MusicBrainz wants them merged."""
+    return _linked(recording, DUPLICATE_LINKS)
 
 
 def find_original(lookup, recording_id: str, own) -> tuple[str, str] | None:
@@ -202,27 +245,36 @@ NON_WORD_RE = re.compile(r"[^\w]+")
 LENGTH_TOLERANCE = 5  # seconds – remasters/edits of the same recording differ by a second or two
 VERSION_LENGTH_TOLERANCE = 15  # a remix may be a little longer or shorter than its source
 # a different performance or product – never a merge target (MusicBrainz Style/Recording: "different performances …
-# always separate recordings"); only offered when the track itself is one of these
+# always separate recordings"); only offered when the track itself is one of these. "Taylor's Version" & co. are
+# re-recordings by the same artist of the same work – same title, often the same length.
 OTHER_PERFORMANCE_RE = re.compile(
-    r"\b(live|karaoke|instrumental|a ?cappella|demo|re-?recorded|re-?recording|cover|acoustic|unplugged)\b",
+    r"\b(live|karaoke|instrumental|a ?cappella|demo|re-?recorded|re-?recording|cover|acoustic|unplugged)\b"
+    r"|\b\w+['’]s version\b",
     re.IGNORECASE)
+# attributes of the work relationship ("recording of") that mark a different performance or only part of the work
+OTHER_PERFORMANCE_ATTRIBUTES = {"live", "cover", "partial", "instrumental", "medley", "karaoke", "a cappella"}
 
 
 EVIDENCE_LABELS = {
-    "A": "gleiche ISRC wie eine Aufnahme aus einem früheren Jahr – fast sicher dieselbe Aufnahme, doppelt angelegt",
-    "B1": "gleicher Künstler und Titel, Länge ±2 s, früheres Jahr – möglicherweise dieselbe Aufnahme, prüfen",
-    "B2": "gleicher Künstler und Titel, früheres Jahr, Länge ±3–5 s oder unbekannt – schwacher Hinweis",
-    "V": "Remix/Edit/Remaster ohne Verknüpfung zur Quelle",
-    "C": "eigene Fassung (Live, Remix, Cover, Version …) – Datum ist richtig",
-    "E": "frühere Fassung nur im selben Jahr (z. B. Vorab-Single) – fürs Song-Jahr egal",
-    "D": "nichts Früheres bei MusicBrainz – meist wirklich zuerst auf diesem Album erschienen",
+    "A": "same ISRC as a recording from an earlier year – almost certainly the same recording, entered twice",
+    "B1": "same artist and title, length ±2 s, earlier year – possibly the same recording, check",
+    "W": "same artist, same work, earlier year, length ±5 s, neither live nor cover according to MusicBrainz – "
+         "possibly the same recording, check",
+    "B2": "same artist and title, earlier year, length ±3–5 s or unknown – weak hint",
+    "V": "remix/edit/remaster without a link to its source",
+    "C": "a version of its own (live, remix, cover, version …) – the date is right",
+    "E": "earlier version only in the same year (e.g. a single ahead of the album) – no matter for the song year",
+    "D": "nothing earlier at MusicBrainz – usually really first released on this album",
+    "M": "linked as identical (deprecated \"first track release\"/\"remaster\") – merge at MusicBrainz",
+    "S": "the date only comes from a Bootleg/Promotion/Pseudo-Release – possibly too early",
 }
-LISTED = {"A", "B1", "V"}
+LISTED = {"A", "B1", "W", "V", "M", "S"}
 OWN_VERSION_RE = re.compile(r"\b(live|remix|remixed|mix|version|edit|cover|re-?recorded|re-?recording|acoustic|demo|"
                             r"dub|instrumental|unplugged|extended|rework|reprise|medley)\b", re.IGNORECASE)
 
 
-def evidence_class(item, rec: dict, isrc_hits: list[dict], found: list, unlinked: bool) -> str:
+def evidence_class(item, rec: dict, isrc_hits: list[dict], found: list, unlinked: bool,
+                   work_hits: list | tuple = ()) -> str:
     """How strong is the evidence that an earlier version of this recording exists at MusicBrainz?"""
     own = year_of(item.get(DATE_FIELD))
     if unlinked:
@@ -234,9 +286,11 @@ def evidence_class(item, rec: dict, isrc_hits: list[dict], found: list, unlinked
     earlier = [c for c in found if own and 0 < year_of(c[1]) < own]
     if any(c[2] is not None and c[2] <= 2 for c in earlier):
         return "B1"
+    if any(own and 0 < year_of(c[1]) < own for c in work_hits):
+        return "W"
     if earlier:
         return "B2"
-    if found or isrc_hits:
+    if found or isrc_hits or work_hits:
         return "E"
     return "D"
 
@@ -245,16 +299,16 @@ def case_of(unlinked: bool, disambiguation: str) -> tuple[str, str]:
     """(what the track probably is, what the MusicBrainz rules say to do) – Style/Recording, recording relationships."""
     text = (disambiguation or "").lower()
     if unlinked and "remaster" in text:
-        return ("Remaster – bei MusicBrainz dieselbe Aufnahme wie das Original",
-                "Zusammenführen prüfen (in die ältere Aufnahme), nur wenn identisch; „remaster of“ ist veraltet")
+        return ("remaster – the same recording as the original at MusicBrainz",
+                "check a merge (into the older recording), only if identical; \"remaster of\" is deprecated")
     if unlinked and re.search(r"\bedit\b", text):
-        return ("Edit (gekürzte Fassung) – eigene Aufnahme",
-                "Verknüpfung „edit of“ von dieser Aufnahme zur Quelle eintragen")
+        return ("edit (shortened version) – a recording of its own",
+                "add the relationship \"edit of\" from this recording to its source")
     if unlinked:
-        return ("Remix/Mix – eigene Aufnahme",
-                "Verknüpfung „remix of“ von dieser Aufnahme zur Quelle eintragen")
-    return ("Sampler-Aufnahme, bei MusicBrainz nur hier bekannt – vermutlich Dublette des Originals",
-            "Zusammenführen prüfen, NUR wenn identisch (AcoustID, Länge ±5 s, keine Neueinspielung/kein anderer Mix)")
+        return ("remix/mix – a recording of its own",
+                "add the relationship \"remix of\" from this recording to its source")
+    return ("compilation recording only known from here at MusicBrainz – probably a duplicate of the original",
+            "check a merge, ONLY if identical (AcoustID, length ±5 s, no re-recording, no other mix)")
 
 
 def base_title(title: str) -> str:
@@ -274,6 +328,11 @@ def artist_ids(item) -> set[str]:
     return set(ids or [i.strip() for i in (item.get("mb_artistid") or "").split(";") if i.strip()])
 
 
+def credited_ids(rec: dict) -> set[str]:
+    """Artist ids of a recording's artist credit (beets' normalised MusicBrainz data)."""
+    return {c.get("artist", {}).get("id") for c in rec.get("artist_credit") or [] if isinstance(c, dict)} - {None}
+
+
 def candidates(item, results, tolerance: int = LENGTH_TOLERANCE) -> list[tuple[str, str, int | None, str]]:
     """MusicBrainz search results → earlier recordings of the same song:
     [(recording id, date, length diff s, disambiguation)] – other performances (live, demo, …) left out."""
@@ -284,12 +343,12 @@ def candidates(item, results, tolerance: int = LENGTH_TOLERANCE) -> list[tuple[s
     for rec in results:
         # MusicBrainz' search joins terms with OR: results may be the same title by someone else – keep only
         # recordings credited to (one of) the track's artists
-        if artists and not artists & {c.get("artist", {}).get("id") for c in rec.get("artist_credit") or []
-                                      if isinstance(c, dict)}:
+        if artists and not artists & credited_ids(rec):
             continue
         date = parse_date(rec.get("first_release_date"))
-        if not date or rec.get("id") == item.mb_trackid or title_key(rec.get("title", "")) != title_key(item.title):
-            continue
+        if (not date or rec.get("video") or rec.get("id") == item.mb_trackid
+                or title_key(rec.get("title", "")) != title_key(item.title)):
+            continue  # a music video is always its own recording at MusicBrainz
         kinds = {m.lower() for m in OTHER_PERFORMANCE_RE.findall(f"{rec.get('disambiguation') or ''} "
                                                                   f"{rec.get('title') or ''}")}
         if kinds - own_kind:
@@ -303,6 +362,100 @@ def candidates(item, results, tolerance: int = LENGTH_TOLERANCE) -> list[tuple[s
                 continue
         found.append((rec["id"], rec["first_release_date"], diff, rec.get("disambiguation") or ""))
     return sorted(found, key=lambda c: (c[2] is None, parse_date(c[1])))
+
+
+def work_attributes(rec: dict, work_id: str) -> set[str]:
+    """Attributes of the recording's "recording of" link to this work (live, cover, partial, …), lower case."""
+    return {str(a).lower() for rel in rec.get("work_relations") or []
+            if rel.get("type") == "performance" and (rel.get("work") or {}).get("id") == work_id
+            for a in rel.get("attributes") or []}
+
+
+def work_candidates(item, recordings, work_id: str,
+                    tolerance: int = LENGTH_TOLERANCE) -> list[tuple[str, str, int | None, str]]:
+    """Recordings of the track's work (MusicBrainz browse with artist credits and work links) → earlier recordings
+    that may be the same recording, not merged yet: [(recording id, date, length diff s, title / disambiguation)].
+
+    Only recordings credited to exactly the same artists, of the same kind of performance (a live, cover, partial,
+    instrumental or medley link at MusicBrainz, or such words in title/disambiguation, only when the track is one
+    too), no music videos, length within `tolerance` when both are known, first released strictly earlier."""
+    artists = artist_ids(item)
+    if not artists:
+        return []
+    own = parse_date(item.get(DATE_FIELD))
+    own_rec = next((r for r in recordings if r.get("id") == item.mb_trackid), {})
+    own_attrs = work_attributes(own_rec, work_id)
+    own_kind = {m.lower() for m in OTHER_PERFORMANCE_RE.findall(f"{item.title or ''} "
+                                                                f"{own_rec.get('disambiguation') or ''}")}
+    found = []
+    for rec in recordings:
+        if rec.get("id") == item.mb_trackid or rec.get("video") or credited_ids(rec) != artists:
+            continue
+        attrs = work_attributes(rec, work_id)
+        if (attrs & OTHER_PERFORMANCE_ATTRIBUTES) - own_attrs:
+            continue
+        kinds = {m.lower() for m in OTHER_PERFORMANCE_RE.findall(f"{rec.get('title') or ''} "
+                                                                  f"{rec.get('disambiguation') or ''}")}
+        if kinds - own_kind:
+            continue
+        date = parse_date(rec.get("first_release_date"))
+        if not date or (own and earlier_or_same(own, date)):
+            continue
+        diff = None
+        if rec.get("length") and item.length:
+            diff = round(abs(rec["length"] / 1000 - item.length))
+            if diff > tolerance:
+                continue
+        label = rec.get("title") or ""
+        if rec.get("disambiguation"):
+            label += f" ({rec['disambiguation']})"
+        found.append((rec["id"], rec["first_release_date"], diff, label))
+    return sorted(found, key=lambda c: (c[2] is None, parse_date(c[1])))
+
+
+# release statuses MusicBrainz counts for first-release-date although they are no regular release; only
+# "Cancelled" is left out there (musicbrainz-server, MBS-12800)
+DOUBTFUL_STATUSES = {"bootleg", "promotion", "pseudo-release"}
+NOT_COUNTED_STATUSES = {"cancelled"}
+
+
+def _sort_key(date: tuple[int, int, int]) -> tuple[int, int, int]:
+    """MusicBrainz orders release dates with unknown month/day last ("1980-05" before "1980")."""
+    return date[0], date[1] or 13, date[2] or 32
+
+
+def release_date(release: dict) -> tuple[int, int, int] | None:
+    """Earliest date of a release (its date or any release event), None if it has none."""
+    dates = [parse_date(e.get("date")) for e in release.get("release_events") or []]
+    dates = [d for d in [*dates, parse_date(release.get("date"))] if d]
+    return min(dates, key=_sort_key) if dates else None
+
+
+def status_hint(first_release_date, releases: list[dict]) -> tuple[list[dict], str | None] | None:
+    """Does the recording's first release date only come from Bootleg / Promotion / Pseudo-Release releases?
+    → (those earliest releases, earliest date of the other releases or None); None when not, or when the releases
+    given do not explain the date (incomplete list, data changed since)."""
+    first = parse_date(first_release_date)
+    dated = [(d, r) for r in releases
+             if (d := release_date(r)) and str(r.get("status") or "").lower() not in NOT_COUNTED_STATUSES]
+    if not first or not dated:
+        return None
+    best = min(_sort_key(d) for d, _ in dated)
+    if best != _sort_key(first):
+        return None
+    earliest = [r for d, r in dated if _sort_key(d) == best]
+    if not all(str(r.get("status") or "").lower() in DOUBTFUL_STATUSES for r in earliest):
+        return None
+    others = [d for d, r in dated if str(r.get("status") or "").lower() not in DOUBTFUL_STATUSES]
+    return earliest, format_date(min(others, key=_sort_key)) if others else None
+
+
+def needs_status_check(item) -> bool:
+    """Is the track's date earlier than its regular album's first release (a year earlier at least)? Normal for a
+    single before the album – but also what a misdated bootleg or an early promo looks like."""
+    own = year_of(item.get(DATE_FIELD))
+    original = int(item.get("original_year") or 0)
+    return bool(own and original and own < original and not is_compilation(item) and item.get("album_id"))
 
 
 class FirstReleaseDatePlugin(BeetsPlugin):
@@ -328,14 +481,19 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         # `beet write` (without -f) only compares beets' own fixed tag fields and would miss a changed plugin tag
         from beets.library import Item
 
-        Item._media_tag_fields = Item._media_tag_fields | {DATE_FIELD, ORIG_DATE_FIELD}
-        self.config.add({"follow_versions": "compilations"})
+        Item._media_tag_fields = Item._media_tag_fields | set(TAG_FIELDS)
+        self.config.add({"follow_versions": "compilations", "max_work_recordings": 200})
         for year_field, date_field in COMPUTED_YEARS.items():
             self.template_fields[year_field] = lambda item, field=date_field: year_of(item.get(field))
         self._lookups: dict[str, dict] = {}
+        self._works: dict[str, tuple[list[dict], int]] = {}
+        # items whose date this plugin removed: their tags are deleted on the next write (beets only writes fields
+        # that exist, so the old tag would stay in the file and come back with `beet update`)
+        self._clear_tags: dict[int, object] = {}
         self.register_listener("mb_track_extract", self.extract)
         self.register_listener("import_task_apply", self.imported)
         self.register_listener("albuminfo_received", self.checked)
+        self.register_listener("write", self.writing)
 
     @staticmethod
     def extract(data) -> dict:
@@ -349,18 +507,39 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         try:
             check_album(info)
         except Exception as exc:  # noqa: BLE001 – never break an import over an extra date
-            self._log.warning("firstreleasedate: Prüfung übersprungen: {0}", exc)
+            self._log.warning("firstreleasedate: check skipped: {0}", exc)
+
+    def _remove(self, item, fields) -> None:
+        """Delete fields from the item; remember to delete the matching tags from the file on its next write."""
+        removed = False
+        for field in fields:
+            if field in item.keys():
+                del item[field]
+                removed = True
+        if removed and any(f in TAG_FIELDS for f in fields):
+            self._clear_tags[id(item)] = item
+
+    def writing(self, item, path, tags) -> None:
+        """beets is about to write tags: drop this plugin's tags that were removed from the item in this run."""
+        if self._clear_tags.pop(id(item), None) is not item:
+            return
+        for field in TAG_FIELDS:
+            if not item.get(field) and not tags.get(field):
+                tags[field] = None  # MediaFile.update: None deletes the tag
+
+    def _mb(self):
+        if not hasattr(self, "_api"):
+            from beetsplug._utils.musicbrainz import MusicBrainzAPI  # beets' own client: rate limit, retry, user agent
+
+            self._api = MusicBrainzAPI()
+        return self._api
 
     def _lookup(self, recording_id: str) -> dict:
         if recording_id not in self._lookups:
-            from beetsplug._utils.musicbrainz import MusicBrainzAPI  # beets' own client: rate limit + user agent
-
-            if not hasattr(self, "_api"):
-                self._api = MusicBrainzAPI()
             try:
-                self._lookups[recording_id] = self._api.get_recording(recording_id, includes=["recording-rels"])
+                self._lookups[recording_id] = self._mb().get_recording(recording_id, includes=["recording-rels"])
             except Exception as exc:  # noqa: BLE001 – a failed lookup must not break an import
-                self._log.warning("firstreleasedate: Aufnahme {0} nicht abrufbar: {1}", recording_id, exc)
+                self._log.warning("firstreleasedate: recording {0} not available: {1}", recording_id, exc)
                 return {}
         return self._lookups[recording_id]
 
@@ -372,56 +551,84 @@ class FirstReleaseDatePlugin(BeetsPlugin):
 
     def original_fields(self, item) -> dict:
         """{ORIG_*: value} for an item whose recording was made from an earlier one, else {}."""
-        if not item.get("mb_trackid") or not self.wants_versions(item):
+        if not item.get("mb_trackid") or not from_musicbrainz(item) or not self.wants_versions(item):
             return {}
         found = find_original(self._lookup, item.get("mb_trackid"), parse_date(item.get(DATE_FIELD)))
         if not found:
             own = self._lookup(item.get("mb_trackid"))
-            if VERSION_WORDS_RE.search(own.get("disambiguation") or "") and not derived_from(own):
+            # a recording linked as identical ("first track release") has its link – class M, not "unlinked"
+            if (VERSION_WORDS_RE.search(own.get("disambiguation") or "") and not derived_from(own)
+                    and not duplicates_of(own)):
                 return {UNLINKED_FIELD: 1}
             return {}
         rid, date = found
         return {ORIG_DATE_FIELD: date, ORIG_ID_FIELD: rid}
 
+    @staticmethod
+    def _matched(task) -> list[tuple[object, object]]:
+        """(item, the TrackInfo it was matched with – None if unknown) for an import task."""
+        match = getattr(task, "match", None)
+        if task.is_album:
+            mapping = getattr(match, "mapping", None) or {}
+            return [(item, mapping.get(item)) for item in task.items]
+        return [(task.item, getattr(match, "info", None))]
+
     def imported(self, session, task) -> None:
         try:
-            for item in task.items if task.is_album else [task.item]:
+            for item, track in self._matched(task):
+                if not from_musicbrainz(item):
+                    continue  # Discogs & co.: nothing to ask MusicBrainz, nothing to take away
+                if track is not None:
+                    # beets only applies values that exist: a date the new match does not have (or the check
+                    # dropped) would otherwise stay from the file or an earlier import
+                    self._remove(item, [f for f in (DATE_FIELD, SUSPECT_FIELD) if track.get(f) is None])
                 new = self.original_fields(item)
                 for field in ORIG_FIELDS:
                     if new.get(field):
                         item[field] = new[field]
-                    elif field in item.keys():
-                        del item[field]
+                self._remove(item, [f for f in ORIG_FIELDS if not new.get(f)])
         except Exception as exc:  # noqa: BLE001
-            self._log.warning("firstreleasedate: Original-Aufnahmen übersprungen: {0}", exc)
+            self._log.warning("firstreleasedate: original recordings skipped: {0}", exc)
 
     def commands(self):
         command = ui.Subcommand("firstreleasedate",
-                                help="Erstveröffentlichung je Aufnahme (MusicBrainz) für vorhandene Alben eintragen (Album-Abfrage)")
-        command.parser.add_option("-n", "--pretend", action="store_true", default=False, help="nur anzeigen")
-        command.parser.add_option("-k", "--kandidaten", action="store_true", default=False,
-                                  help="Arbeitsliste: verdächtige Titel mit früheren Aufnahmen bei MusicBrainz")
-        command.parser.add_option("--entfernen", action="store_true", default=False,
-                                  help="Rückweg: alle Felder dieses Plugins und seine Tags aus den Dateien entfernen "
-                                       "(Titel-Abfrage)")
-        command.parser.add_option("--alle", action="store_true", default=False,
-                                  help="mit --kandidaten: auch schwache Hinweise (B2) auflisten")
-        command.func = lambda lib, opts, args: (self.worklist(lib, args, show_all=opts.alle) if opts.kandidaten
-                                                else self.remove(lib, args, pretend=opts.pretend) if opts.entfernen
-                                                else self.fill(lib, args, pretend=opts.pretend))
+                                help="store the first release date of each recording (MusicBrainz) for existing "
+                                     "albums (one lookup per album)")
+        command.parser.add_option("-n", "--pretend", action="store_true", default=False,
+                                  help="only show what would change")
+        command.parser.add_option("--candidates", action="store_true", default=False,
+                                  help="MusicBrainz work list (read-only): doubtful tracks with earlier recordings at "
+                                       "MusicBrainz, deprecated links to merge, dates from bootlegs/promos")
+        command.parser.add_option("--remove", action="store_true", default=False,
+                                  help="undo: remove all fields of this plugin and its tags from the files "
+                                       "(track query)")
+        command.parser.add_option("--all", action="store_true", default=False,
+                                  help="with --candidates: also list weak hints (B2)")
+        command.parser.add_option("--status", action="store_true", default=False,
+                                  help="with --candidates: check for EVERY track of the query whether its date only "
+                                       "comes from a Bootleg/Promotion/Pseudo-Release (one request per track); "
+                                       "otherwise only for tracks older than their album")
+        command.func = lambda lib, opts, args: (
+            self.worklist(lib, args, show_all=opts.all, check_status=opts.status) if opts.candidates
+            else self.remove(lib, args, pretend=opts.pretend) if opts.remove
+            else self.fill(lib, args, pretend=opts.pretend))
         return [command]
 
     def fill(self, lib, query, *, pretend: bool) -> dict:
-        totals = {"alben": 0, "titel": 0, "geaendert": 0, "ohne_datum": 0, "verdaechtig": 0, "original": 0}
+        totals = {"albums": 0, "tracks": 0, "changed": 0, "no_date": 0, "suspect": 0, "original": 0,
+                  "other_source": 0}
         for album in lib.albums(query):
             if not album.mb_albumid:
                 continue
+            if not from_musicbrainz(album):
+                totals["other_source"] += 1
+                continue
             info = metadata_plugins.album_for_id(album.mb_albumid, album.get("data_source") or "MusicBrainz")
             if info is None:
-                self._log.warning("firstreleasedate: {0}: Release {1} nicht gefunden", album, album.mb_albumid)
+                self._log.warning("firstreleasedate: {0}: release {1} not found", album, album.mb_albumid)
                 continue
             by_track = {t.release_track_id: t for t in info.tracks if t.release_track_id}
-            totals["alben"] += 1
+            totals["albums"] += 1
             for item in album.items():
                 track = by_track.get(item.mb_releasetrackid)
                 self._apply(item, {f: track.get(f) for f in (DATE_FIELD, SUSPECT_FIELD)} if track else {},
@@ -430,42 +637,44 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         for item in lib.items(list(query) + ["singleton:true"]):
             if item.album_id or not item.mb_trackid:  # "a , b" queries: the extra term only binds to the last part
                 continue
+            if not from_musicbrainz(item):
+                totals["other_source"] += 1
+                continue
             info = metadata_plugins.track_for_id(item.mb_trackid, item.get("data_source") or "MusicBrainz")
             if info is None:
-                self._log.warning("firstreleasedate: {0}: Aufnahme {1} nicht gefunden", item, item.mb_trackid)
+                self._log.warning("firstreleasedate: {0}: recording {1} not found", item, item.mb_trackid)
                 continue
             self._apply(item, {DATE_FIELD: info.get(DATE_FIELD)}, totals, pretend)
-        ui.print_("FIRSTRELEASEDATE-ERGEBNIS " + ", ".join(f"{k}={v}" for k, v in totals.items()))
+        ui.print_("FIRSTRELEASEDATE-RESULT " + ", ".join(f"{k}={v}" for k, v in totals.items()))
         return totals
 
     def _apply(self, item, new: dict, totals: dict, pretend: bool) -> None:
         """Compare an item with freshly fetched MusicBrainz values; store and write only what changed."""
-        totals["titel"] += 1
+        totals["tracks"] += 1
         probe = {"mb_trackid": item.mb_trackid, "comp": item.comp, "albumtypes": item.get("albumtypes"),
                  DATE_FIELD: new.get(DATE_FIELD)}
         new = {**new, **self.original_fields(probe)}
         if not new.get(DATE_FIELD):
-            totals["ohne_datum"] += 1
+            totals["no_date"] += 1
         if new.get(SUSPECT_FIELD):
-            totals["verdaechtig"] += 1
+            totals["suspect"] += 1
         if new.get(ORIG_DATE_FIELD):
             totals["original"] += 1
         old = {f: item.get(f) for f in STORED_FIELDS}
         stale = [f for f in COMPUTED_YEARS if f in item.keys()]  # stored by an early version
         if _comparable(old) == _comparable(new) and not stale:
             return
-        totals["geaendert"] += 1
+        totals["changed"] += 1
         ui.print_(f"{item.artist} - {item.title}: {old.get(DATE_FIELD) or '–'} -> {new.get(DATE_FIELD) or '–'}"
-                  + (f" (Original {new[ORIG_DATE_FIELD]})" if new.get(ORIG_DATE_FIELD) else "")
-                  + (" (Remix/Edit ohne Verknüpfung)" if new.get(UNLINKED_FIELD) else "")
-                  + (" (verdächtig)" if new.get(SUSPECT_FIELD) else ""))
+                  + (f" (original {new[ORIG_DATE_FIELD]})" if new.get(ORIG_DATE_FIELD) else "")
+                  + (" (remix/edit without link)" if new.get(UNLINKED_FIELD) else "")
+                  + (" (suspect)" if new.get(SUSPECT_FIELD) else ""))
         if pretend:
             return
         for field in STORED_FIELDS:
             if new.get(field):
                 item[field] = new[field]
-            elif field in item.keys():
-                del item[field]
+        self._remove(item, [f for f in STORED_FIELDS if not new.get(f)])
         for field in stale:
             del item[field]
         item.store()
@@ -473,17 +682,13 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             item.try_write()
 
     def _search(self, item):
-        if not hasattr(self, "_api"):
-            from beetsplug._utils.musicbrainz import MusicBrainzAPI  # beets' own client: rate limit + user agent
-
-            self._api = MusicBrainzAPI()
         for attempt in range(3):  # MusicBrainz answers 503 when busy – wait and try again
             try:
-                return self._api.search("recording", {"arid": item.mb_artistid.split(";")[0].strip(),
-                                                      "recording": base_title(item.title)}, limit=100)
+                return self._mb().search("recording", {"arid": item.mb_artistid.split(";")[0].strip(),
+                                                       "recording": base_title(item.title)}, limit=100)
             except Exception as exc:  # noqa: BLE001 – one failed search must not end the list
                 if attempt == 2:
-                    self._log.warning("firstreleasedate: Suche für {0} fehlgeschlagen: {1}", item, exc)
+                    self._log.warning("firstreleasedate: search for {0} failed: {1}", item, exc)
                 else:
                     time.sleep(10 * (attempt + 1))
         return None
@@ -491,56 +696,156 @@ class FirstReleaseDatePlugin(BeetsPlugin):
     def _isrc_hits(self, recording_id: str) -> tuple[dict, list[dict]]:
         """(recording with ISRCs, other recordings sharing one of its ISRCs)."""
         try:
-            rec = self._api.get_recording(recording_id, includes=["isrcs"])
+            rec = self._mb().get_recording(recording_id, includes=["isrcs"])
         except Exception:  # noqa: BLE001
             return {}, []
         hits = []
         for isrc in (rec.get("isrcs") or [])[:3]:
             try:
-                data = self._api._get_resource(f"isrc/{isrc}")
+                data = self._mb()._get_resource(f"isrc/{isrc}")
             except Exception:  # noqa: BLE001
                 continue
             hits += [r for r in data.get("recordings") or [] if r.get("id") != recording_id]
         return rec, hits
 
-    def worklist(self, lib, query, *, show_all: bool = False) -> dict:
-        """Compilation tracks only known from this compilation + unlinked remixes → MusicBrainz work list, sorted by
-        evidence (read-only). Without evidence of an earlier version a track is counted, not listed: most of them
-        really came out first on that compilation (new songs, soundtracks, covers, exclusive remixes)."""
+    def _work_recordings(self, work_id: str) -> tuple[list[dict], int]:
+        """(recordings of a work with artist credits and work links, total count at MusicBrainz) – browsed 100 at a
+        time, at most `max_work_recordings` (0 = all): standards and classical works have thousands."""
+        if work_id in self._works:
+            return self._works[work_id]
+        cap = int(self.config["max_work_recordings"].get() or 0)
+        recordings: list[dict] = []
+        total = 0
+        try:
+            while True:
+                page = self._mb()._get_resource("recording", work=work_id, includes=["artist-credits", "work-rels"],
+                                                limit=100, offset=len(recordings))
+                total = int(page.get("recording_count") or 0)
+                batch = page.get("recordings") or []
+                recordings += batch
+                if not batch or len(recordings) >= total or (cap and len(recordings) >= cap):
+                    break
+        except Exception as exc:  # noqa: BLE001 – one failed request must not end the list
+            self._log.warning("firstreleasedate: work {0} not available: {1}", work_id, exc)
+        if cap:
+            recordings = recordings[:cap]
+        self._works[work_id] = (recordings, total)
+        return recordings, total
+
+    def _releases(self, recording_id: str, pages: int = 3) -> list[dict] | None:
+        """All releases of a recording with status and dates (browse, 100 per request); None if the list could not
+        be read completely – a hint must never rest on half the data."""
+        releases: list[dict] = []
+        try:
+            for _ in range(pages):
+                page = self._mb()._get_resource("release", recording=recording_id, limit=100, offset=len(releases))
+                batch = page.get("releases") or []
+                releases += batch
+                if not batch or len(releases) >= int(page.get("release_count") or 0):
+                    return releases
+        except Exception as exc:  # noqa: BLE001
+            self._log.warning("firstreleasedate: releases of {0} not available: {1}", recording_id, exc)
+        return None
+
+    def worklist(self, lib, query, *, show_all: bool = False, check_status: bool = False) -> dict:
+        """MusicBrainz work list, read-only – it never changes a field or a file:
+
+        * compilation tracks only known from this compilation + unlinked remixes, sorted by evidence. Without
+          evidence of an earlier version a track is counted, not listed: most of them really came out first on that
+          compilation (new songs, soundtracks, covers, exclusive remixes).
+        * recordings linked to an earlier copy with a deprecated relationship (merge at MusicBrainz) – checked for
+          tracks with a stored source and for the tracks whose version links are followed (`follow_versions`).
+        * dates that only come from a Bootleg / Promotion / Pseudo-Release (tracks older than their album; with
+          `check_status` every track of the query)."""
         totals = {k: 0 for k in EVIDENCE_LABELS}
-        totals["fehlgeschlagen"] = 0
-        todo = {i.id: i for i in lib.items(list(query) + [f"{SUSPECT_FIELD}:1"])}
-        todo.update({i.id: i for i in lib.items(list(query) + [f"{UNLINKED_FIELD}:1"])})
-        for item in sorted(todo.values(), key=lambda i: (i.albumartist, i.album, i.disc, i.track)):
-            if item.get(ORIG_DATE_FIELD) or not (item.mb_artistid and item.mb_trackid):
-                continue
-            unlinked = bool(item.get(UNLINKED_FIELD))
-            results = self._search(item)
-            if results is None:
-                totals["fehlgeschlagen"] += 1
-                continue
-            found = candidates(item, results, tolerance=VERSION_LENGTH_TOLERANCE if unlinked else LENGTH_TOLERANCE)
-            rec, isrc_hits = ({}, []) if unlinked else self._isrc_hits(item.mb_trackid)
-            klass = evidence_class(item, rec, isrc_hits, found, unlinked)
-            totals[klass] += 1
-            if klass not in LISTED and not (show_all and klass == "B2"):
-                continue
-            own = self._lookup(item.mb_trackid) if unlinked else rec
-            kind, action = case_of(unlinked, own.get("disambiguation") or "")
-            ui.print_(f"[{klass}] {item.artist} - {item.title}  [{item.album}]  hier: {item.get(DATE_FIELD)}  "
-                      f"https://musicbrainz.org/recording/{item.mb_trackid}")
-            ui.print_(f"    Beleg: {EVIDENCE_LABELS[klass]}")
-            ui.print_(f"    Fall: {kind}")
-            ui.print_(f"    Aktion: {action}")
-            for hit in isrc_hits[:3]:
-                ui.print_(f"    gleiche ISRC: {hit.get('first_release_date') or '?'}  "
-                          f"https://musicbrainz.org/recording/{hit['id']}")
-            for rec_id, date, diff, disambiguation in found[:3]:
-                ui.print_(f"    Kandidat: {date}  https://musicbrainz.org/recording/{rec_id}"
-                          + (f"  (Länge ±{diff} s)" if diff is not None else "  (Länge unbekannt)")
-                          + (f"  [{disambiguation}]" if disambiguation else ""))
-        ui.print_("KANDIDATEN-ERGEBNIS " + ", ".join(f"{k}={v}" for k, v in totals.items()))
+        totals["failed"] = 0
+        items = sorted((i for i in lib.items(query) if i.mb_trackid and from_musicbrainz(i)),
+                       key=lambda i: (i.albumartist, i.album, i.disc, i.track))
+        for item in items:
+            if (item.get(SUSPECT_FIELD) or item.get(UNLINKED_FIELD)) and not item.get(ORIG_DATE_FIELD):
+                self._evidence(item, totals, show_all)
+            if item.get(ORIG_ID_FIELD) or self.wants_versions(item):
+                self._duplicate_links(item, totals)
+            if item.get(DATE_FIELD) and (check_status or needs_status_check(item)):
+                self._status(item, totals)
+        ui.print_("CANDIDATES-RESULT " + ", ".join(f"{k}={v}" for k, v in totals.items()))
         return totals
+
+    @staticmethod
+    def _header(klass: str, item, kind: str = "", action: str = "") -> None:
+        ui.print_(f"[{klass}] {item.artist} - {item.title}  [{item.album}]  here: {item.get(DATE_FIELD) or '–'}  "
+                  f"https://musicbrainz.org/recording/{item.mb_trackid}")
+        ui.print_(f"    evidence: {EVIDENCE_LABELS[klass]}")
+        if kind:
+            ui.print_(f"    case: {kind}")
+        if action:
+            ui.print_(f"    action: {action}")
+
+    def _evidence(self, item, totals: dict, show_all: bool) -> None:
+        if not item.mb_artistid:
+            return
+        unlinked = bool(item.get(UNLINKED_FIELD))
+        results = self._search(item)
+        if results is None:
+            totals["failed"] += 1
+            return
+        found = candidates(item, results, tolerance=VERSION_LENGTH_TOLERANCE if unlinked else LENGTH_TOLERANCE)
+        rec, isrc_hits = ({}, []) if unlinked else self._isrc_hits(item.mb_trackid)
+        work_hits, work_note = [], ""
+        work_id = (item.get("mb_workid") or "").strip()
+        if work_id and not unlinked:
+            recordings, total = self._work_recordings(work_id)
+            work_hits = work_candidates(item, recordings, work_id)
+            if total > len(recordings):
+                work_note = f"work has {total} recordings, only {len(recordings)} checked (max_work_recordings)"
+        klass = evidence_class(item, rec, isrc_hits, found, unlinked, work_hits)
+        totals[klass] += 1
+        if klass not in LISTED and not (show_all and klass == "B2"):
+            return
+        own = self._lookup(item.mb_trackid) if unlinked else rec
+        self._header(klass, item, *case_of(unlinked, own.get("disambiguation") or ""))
+        for hit in isrc_hits[:3]:
+            ui.print_(f"    same ISRC: {hit.get('first_release_date') or '?'}  "
+                      f"https://musicbrainz.org/recording/{hit['id']}")
+        for rec_id, date, diff, disambiguation in found[:3]:
+            ui.print_(f"    candidate: {date}  https://musicbrainz.org/recording/{rec_id}"
+                      + (f"  (length ±{diff} s)" if diff is not None else "  (length unknown)")
+                      + (f"  [{disambiguation}]" if disambiguation else ""))
+        for rec_id, date, diff, label in work_hits[:3]:
+            ui.print_(f"    same work: {date}  https://musicbrainz.org/recording/{rec_id}"
+                      + (f"  (length ±{diff} s)" if diff is not None else "  (length unknown)")
+                      + (f"  [{label}]" if label else ""))
+        if work_hits or work_note:
+            ui.print_(f"    work: https://musicbrainz.org/work/{work_id}" + (f"  ({work_note})" if work_note else ""))
+
+    def _duplicate_links(self, item, totals: dict) -> None:
+        targets = duplicates_of(self._lookup(item.mb_trackid))
+        if not targets:
+            return
+        totals["M"] += 1
+        self._header("M", item, "two entries of the same recording, only linked instead of merged",
+                     "check a merge (into the older recording), only if identical – the relationship is deprecated "
+                     "at MusicBrainz; after the merge the normal first release date is right")
+        for target in targets[:3]:
+            ui.print_(f"    earlier copy: https://musicbrainz.org/recording/{target}")
+
+    def _status(self, item, totals: dict) -> None:
+        releases = self._releases(item.mb_trackid)
+        if releases is None:
+            totals["failed"] += 1
+            return
+        hint = status_hint(item.get(DATE_FIELD), releases)
+        if hint is None:
+            return
+        earliest, other = hint
+        totals["S"] += 1
+        self._header("S", item, "the earliest release is not a regular release",
+                     "check date and status of this release at MusicBrainz (misdated bootleg?). A promo before the "
+                     "street date is regular at MusicBrainz and may count.")
+        for release in earliest[:3]:
+            ui.print_(f"    earliest release: {release.get('status')} {format_date(release_date(release))}  "
+                      f"https://musicbrainz.org/release/{release.get('id')}  {release.get('title') or ''}")
+        ui.print_(f"    without Bootleg/Promotion/Pseudo-Release: {other or 'no other release with a date'}")
 
     def remove(self, lib, query, *, pretend: bool) -> dict:
         """Undo: drop this plugin's fields and delete its tags from the files – nothing else is touched."""
@@ -548,22 +853,22 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         from mediafile import MediaFile, UnreadableFileError
 
         fields = (*STORED_FIELDS, *COMPUTED_YEARS)
-        totals = {"titel": 0, "felder_entfernt": 0, "tags_entfernt": 0, "fehler": 0}
+        totals = {"tracks": 0, "fields_removed": 0, "tags_removed": 0, "errors": 0}
         for item in lib.items(query):
-            totals["titel"] += 1
+            totals["tracks"] += 1
             stored = [f for f in fields if f in item.keys()]
             try:
                 media = MediaFile(syspath(item.path))
-                tagged = [f for f in (DATE_FIELD, ORIG_DATE_FIELD) if getattr(media, f, None)]
+                tagged = [f for f in TAG_FIELDS if getattr(media, f, None)]
             except (UnreadableFileError, OSError) as exc:
-                self._log.warning("firstreleasedate: {0} nicht lesbar: {1}", item.path, exc)
-                totals["fehler"] += 1
+                self._log.warning("firstreleasedate: {0} not readable: {1}", item.path, exc)
+                totals["errors"] += 1
                 continue
             if not stored and not tagged:
                 continue
-            totals["felder_entfernt"] += bool(stored)
-            totals["tags_entfernt"] += bool(tagged)
-            ui.print_(f"{item.artist} - {item.title}: Felder {', '.join(stored) or '–'}; Tags {', '.join(tagged) or '–'}")
+            totals["fields_removed"] += bool(stored)
+            totals["tags_removed"] += bool(tagged)
+            ui.print_(f"{item.artist} - {item.title}: fields {', '.join(stored) or '–'}; tags {', '.join(tagged) or '–'}")
             if pretend:
                 continue
             if tagged:
@@ -574,6 +879,6 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             for field in stored:
                 del item[field]
             item.store()
-        ui.print_("ENTFERNEN-ERGEBNIS " + ", ".join(f"{k}={v}" for k, v in totals.items())
-                  + (" (nur Vorschau)" if pretend else ""))
+        ui.print_("REMOVE-RESULT " + ", ".join(f"{k}={v}" for k, v in totals.items())
+                  + (" (preview only)" if pretend else ""))
         return totals
