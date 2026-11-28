@@ -70,7 +70,8 @@ Commands
                                          work list for MusicBrainz (read-only, never edits anything): doubtful tracks
                                          with evidence for an earlier, unmerged recording (same ISRC; same title and
                                          artist; same work and artist), deprecated duplicate links to merge, and dates
-                                         that only come from a Bootleg/Promotion/Pseudo-Release.
+                                         that only come from a Bootleg/Promotion/Pseudo-Release; for every track an
+                                         ISRC assigned earlier than the stored first release (class I, no network).
 How it gets the data: event `mb_track_extract` (raw recording data, import + mbsync), checks in `albuminfo_received`,
 version links on `import_task_apply` (after the match is chosen – never for every search candidate), re-applied in an
 import stage after beets' re-import bookkeeping; `album_matched` with library items (mbsync) drops values the new
@@ -79,6 +80,7 @@ data no longer has. mbsync does NOT follow version links (that would cost reques
 
 from __future__ import annotations
 
+import datetime
 import re
 import time
 from collections import defaultdict
@@ -197,6 +199,42 @@ def track_mapper(info):
                      and t.get("medium") == item.get("disc")), None)
 
     return find
+
+
+# ISRC: CC (country) + XXX (registrant) + YY (year the code was assigned) + NNNNN, hyphens optional
+ISRC_RE = re.compile(r"[A-Z]{2}[A-Z0-9]{3}(\d{2})\d{5}")
+ISRC_CENTURY_PIVOT = 30  # YY > 30 -> 19YY, else 20YY (ISRCs exist since 1986; older recordings got codes later)
+
+
+def isrc_year(isrc) -> int | None:
+    """Year in which an ISRC was assigned (its characters 6-7, YY), None for a malformed code or a future year.
+
+    Heuristic for the century: YY > 30 -> 19YY, else 20YY. It is the ASSIGNMENT year, not a release date: a recording
+    made in 1974 and first released in 1992 may well carry a 1974 code and still be first released in 1992."""
+    code = re.sub(r"[\s-]", "", str(isrc or "")).upper()
+    match = ISRC_RE.fullmatch(code)
+    if not match:
+        return None
+    yy = int(match.group(1))
+    year = 1900 + yy if yy > ISRC_CENTURY_PIVOT else 2000 + yy
+    return year if year <= datetime.date.today().year else None
+
+
+def earlier_isrcs(item) -> list[tuple[int, str]]:
+    """[(assignment year, ISRC)] of the item's ISRCs (beets field `isrc`, several separated by ';') assigned in an
+    earlier year than its stored first release date, earliest first; [] without a stored date."""
+    own = year_of(item.get(DATE_FIELD))
+    if not own:
+        return []
+    value = item.get("isrc") or ""
+    codes = value if isinstance(value, (list, tuple)) else re.split(r"[;,/]", str(value))
+    found = set()
+    for code in codes:
+        code = re.sub(r"[\s-]", "", str(code or "")).upper()
+        year = isrc_year(code)
+        if year and year < own:
+            found.add((year, code))
+    return sorted(found)
 
 
 def from_musicbrainz(obj) -> bool:
@@ -342,8 +380,10 @@ EVIDENCE_LABELS = {
     "D": "nothing earlier at MusicBrainz - usually really first released on this album",
     "M": "linked as identical (deprecated \"first track release\"/\"remaster\") - merge at MusicBrainz",
     "S": "the date only comes from a Bootleg/Promotion/Pseudo-Release - possibly too early",
+    "I": "an ISRC of this track was assigned in an earlier year than the stored first release - evidence to check, "
+         "never applied",
 }
-LISTED = {"A", "B1", "W", "V", "M", "S"}
+LISTED = {"A", "B1", "W", "V", "M", "S", "I"}
 OWN_VERSION_RE = re.compile(r"\b(live|remix|remixed|mix|version|edit|cover|re-?recorded|re-?recording|acoustic|demo|"
                             r"dub|instrumental|unplugged|extended|rework|reprise|medley)\b", re.IGNORECASE)
 
@@ -959,6 +999,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
     def worklist(self, lib, query, *, show_all: bool = False, check_status: bool = False) -> dict:
         """MusicBrainz work list, read-only - it never changes a field or a file:
 
+        * every track: an ISRC assigned in an earlier year than the stored first release (class I, no request).
         * compilation tracks only known from this compilation + unlinked remixes, sorted by evidence. Without
           evidence of an earlier version a track is counted, not listed: most of them really came out first on that
           compilation (new songs, soundtracks, covers, exclusive remixes).
@@ -975,6 +1016,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         items = sorted((i for i in lib.items(query) if i.mb_trackid and from_musicbrainz(i)),
                        key=lambda i: (i.albumartist, i.album, i.disc, i.track))
         for item in items:
+            self._isrc_year(item, totals)
             if (item.get(SUSPECT_FIELD) or item.get(UNLINKED_FIELD)) and not item.get(ORIG_DATE_FIELD):
                 self._evidence(item, totals, show_all)
             if item.get(ORIG_ID_FIELD) or self.wants_versions(item):
@@ -993,6 +1035,21 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             ui.print_(f"    case: {kind}")
         if action:
             ui.print_(f"    action: {action}")
+
+    def _isrc_year(self, item, totals: dict) -> None:
+        """Class I: an ISRC assigned before the stored first release year. Read from the library, no request."""
+        earlier = earlier_isrcs(item)
+        if not earlier:
+            return
+        totals["I"] += 1
+        self._header("I", item,
+                     "the ISRC year is the year the code was assigned, not a release date: a recording made in "
+                     "1974 but first released in 1992 is rightly 1992 - this is evidence to check, never applied",
+                     "open the ISRC page: if it lists another recording of this track with an earlier release, "
+                     "check a merge (only if identical); otherwise check whether an earlier release is missing")
+        for year, code in earlier[:3]:
+            ui.print_(f"    ISRC {code}: assigned {year}, stored first release {item.get(DATE_FIELD)}  "
+                      f"https://musicbrainz.org/isrc/{code}")
 
     def _evidence(self, item, totals: dict, show_all: bool) -> None:
         if not item.mb_artistid:

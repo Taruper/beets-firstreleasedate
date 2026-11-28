@@ -559,6 +559,7 @@ def test_tags_of_untouched_items_are_never_deleted():
 
 # --- second review 2026-11-28 ------------------------------------------------------------------------------------------
 
+import datetime  # noqa: E402
 import os  # noqa: E402
 
 from beets import config as beets_config  # noqa: E402
@@ -846,7 +847,7 @@ def test_recordings_with_too_many_releases_are_reported_separately(lib, capsys):
 
 def test_console_output_has_no_en_dash(lib, capsys, monkeypatch):
     # review: "–" shows as "?" on Windows consoles
-    compilation_track(lib)
+    compilation_track(lib, isrc="SEAYD7415011")
     plugin_with(FakeAPI(works={"w1": WORK}, recordings={"own": LEGACY["later_copy"]})).worklist(lib, [])
     for album_ in lib.albums():
         album_.mb_albumid = "x"
@@ -855,10 +856,47 @@ def test_console_output_has_no_en_dash(lib, capsys, monkeypatch):
     monkeypatch.setattr(fr.metadata_plugins, "album_for_id", lambda *a: info)
     plugin_with(follow_versions="no").fill(lib, [], pretend=True)
     out = capsys.readouterr().out
-    assert "[W]" in out and "[M]" in out and "2000 -> -" in out
+    assert "[W]" in out and "[M]" in out and "[I]" in out and "2000 -> -" in out
     assert "–" not in out and "…" not in out
     printed = [*fr.EVIDENCE_LABELS.values(),
                *(text for unlinked in (True, False) for disambiguation in ("2011 remaster", "radio edit", "remix", "")
                  for text in fr.case_of(unlinked, disambiguation))]
     assert not [text for text in printed if "–" in text or "…" in text]
 
+
+# class I: ISRC assigned in an earlier year than the stored first release
+
+@pytest.mark.parametrize("isrc, year", [
+    ("SEAYD7415011", 1974), ("SE-AYD-74-15011", 1974), ("seayd7415011", 1974), ("USRC19900001", 1999),
+    ("GBAYE3100001", 1931), ("GBAYE0000001", 2000), ("GBAYE2600001", 2026),
+    ("GBAYE3000001", 2030 if datetime.date.today().year >= 2030 else None),  # 30 -> 2030: no future years
+    ("", None), (None, None), ("SEAYD741501", None), ("SEAYD74150111", None), ("S1AYD7415011", None),
+    ("SEAYD74A5011", None), ("SEAYDX415011", None),
+])
+def test_isrc_year(isrc, year):
+    assert fr.isrc_year(isrc) == year
+
+
+def test_earlier_isrcs_reads_several_codes_and_needs_a_stored_date():
+    item = Item(isrc="USABC0512345; SEAYD7415011;bad", **{fr.DATE_FIELD: "1992-06-01"})
+    assert fr.earlier_isrcs(item) == [(1974, "SEAYD7415011")]
+    assert fr.earlier_isrcs(Item(isrc="SEAYD7415011", **{fr.DATE_FIELD: "1974"})) == []  # same year: fine
+    assert fr.earlier_isrcs(Item(isrc="SEAYD7415011")) == []  # no stored date
+    assert fr.earlier_isrcs(Item(isrc="", **{fr.DATE_FIELD: "1992"})) == []
+
+
+def test_worklist_lists_isrc_year_for_every_track_without_requests(lib, capsys):
+    # the owner's library: ABBA "Waterloo (German version)", ISRC SEAYD7415011, stored 1992 - released 1974
+    item = BeetsItem(title="Waterloo (German version)", artist="ABBA", album="Gold", mb_trackid="rec",
+                     data_source="MusicBrainz", isrc="SEAYD7415011", path=b"/x.flac", **{fr.DATE_FIELD: "1992"})
+    later = BeetsItem(title="Other", artist="ABBA", album="Gold", mb_trackid="rec2", data_source="MusicBrainz",
+                      isrc="SEAYD9200001", path=b"/y.flac", **{fr.DATE_FIELD: "1992"})
+    lib.add_album([item, later])
+    api = FakeAPI()
+    totals = plugin_with(api, follow_versions="no").worklist(lib, [])
+    out = capsys.readouterr().out
+    assert totals["I"] == 1 and api.calls == []  # not suspect, not a compilation: no request at all
+    assert "[I] ABBA - Waterloo (German version)" in out and "assigned 1974" in out
+    assert "https://musicbrainz.org/isrc/SEAYD7415011" in out and "SEAYD9200001" not in out
+    assert "not a release date" in out
+    assert lib.get_item(item.id)[fr.DATE_FIELD] == "1992"  # read-only
