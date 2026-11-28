@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--candidates`: class `S` when a date only comes from Bootleg, Promotion or Pseudo-Release releases (MusicBrainz
   only leaves out Cancelled ones), with the earliest regular date; checked for tracks older than their regular
   album, `--status` checks every track of the query. Only on a complete release list.
+- `--candidates`: class `I` when an ISRC of the track (beets field `isrc`, several separated by `;`) was assigned in
+  an earlier year than the stored first release date (ISRC characters 6-7; YY above 30 = 19YY, else 20YY), with the
+  link `https://musicbrainz.org/isrc/<ISRC>`. Needs no request, so it is checked for every track of the query. The
+  ISRC year is the assignment year, not a release date - evidence to check, never applied.
+- `--candidates`: `too_many_releases` counts (and `[S?]` shows) recordings with more than 300 releases, whose
+  status check is skipped; before, they were counted as `failed`.
+- `beet firstreleasedate`: summary counters `unmatched` (track not found on the release, left alone) and
+  `tag_retry` (a tag deletion that failed earlier was written again).
 - README: how it works, a quick start for people coming from beets issue #1498, comparison with oldestdate,
   recordingdate and yearfixer, edge cases, and why "first track release" is only a hint.
 
@@ -40,6 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `mb_trackid`/`mb_albumid`) are skipped on import, in `beet firstreleasedate` and in `--candidates`: no MusicBrainz
   requests, no warnings, fields and tags untouched.
 - Music videos are never offered as merge candidates.
+- `beet firstreleasedate` finds tracks on the release like beets' `mbsync`: release track id, else recording id,
+  several copies of one recording told apart by disc and track number.
+- An original (source recording) date is only stored and written when it is strictly earlier than the recording's
+  own date, and only when the own date is known; without an own date no source recording is looked up.
+- Console output uses "-" instead of the en dash, which Windows consoles show as "?".
 
 ### Fixed
 
@@ -48,6 +61,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A date (or suspect mark, or version source) that a re-import or `beet firstreleasedate` no longer supports is
   removed from the file as well as from the database; before, the old tag stayed in the file and `beet update`
   brought it back. Tags the plugin did not remove itself (e.g. written by Picard) are left alone.
+- Re-import (`beet import -L`, or the same files again): beets' re-import bookkeeping copied the old flexible fields
+  back after the new match was applied, so new dates and removals were undone. The plugin now re-applies its
+  decisions in an import stage after that step (before files are written), and its fields are marked as fresh for
+  beets' re-import.
+- `beet firstreleasedate` deleted the date (and tag) of a track it could not find on the release (no release track
+  id, re-entered tracklist, merged release with new track ids). Such tracks are now skipped and counted.
+- `mbsync` left a stale suspect mark, a date the new data no longer has, and an original date that the new (earlier)
+  date contradicts - Navidrome then showed the wrong "original" year. These are now dropped when mbsync applies the
+  new data (no extra request). mbsync still does not follow version links; run `beet firstreleasedate` afterwards.
+- With an unknown own date, any date of a linked source recording was taken as the original, even one later than
+  the release you own.
+- The write listener deleted every plugin tag the item did not have, including a `RECORDING_FIRSTRELEASEDATE`
+  written by Picard or by hand; it now deletes exactly the tags the plugin removed.
+- A failed or skipped write (locked file, `import.write: no`) left a removed tag in the file for good. The tags to
+  delete are now kept in the database (`firstreleasedate_clear_tags`) until a write succeeds, and
+  `beet firstreleasedate` retries the write even when the database is up to date. The unbounded in-memory list of
+  items is gone.
+- `--candidates`: failed ISRC, work and recording lookups are counted as `failed` (instead of looking like "no
+  evidence"), and a failed work lookup is no longer cached for the rest of the run.
+- A track re-imported with another data source (e.g. re-matched to Discogs) kept this plugin's MusicBrainz fields;
+  they are now removed, and its tags on the next write.
 
 ## [0.1.0] - 2026-11-27
 

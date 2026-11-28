@@ -56,13 +56,27 @@ it and drops it. This plugin keeps it, checks it, and stores it next to beets' o
    deprecated "remaster of" link, which joins a remaster to the same, earlier recording – to the earliest source and
    stores that date separately (`original_recording_first_release_date`). This costs one recording lookup per track
    and is on for compilations only by default (`follow_versions`). The deprecated "first track release" link is
-   **not** used for the date, see [below](#why-first-track-release-is-only-a-hint).
+   **not** used for the date, see [below](#why-first-track-release-is-only-a-hint). Two guards keep a wrong
+   "original" out: it must be **strictly earlier** than the recording's own date (players show the original first,
+   so a later or equal one would show a wrong year), and without an own date there is no original at all.
 4. **Re-import / refresh:** a value the new match no longer supports is removed from the database *and* from the
-   file, so `beet update` cannot bring it back.
+   file, so `beet update` cannot bring it back. On a re-import (`beet import -L`, or the same files again) beets
+   copies the old flexible fields back after the new match is applied; the plugin re-applies its decisions in an
+   import stage right after that, before the files are written.
+5. **`mbsync`:** beets applies the new release data and the plugin drops what the new data no longer has (a removed
+   date, a stale suspect mark, an original that is no longer earlier than the new date) - no extra request. mbsync
+   does **not** follow version links (that would cost one request per track) and gives singletons no such check, so
+   run `beet firstreleasedate` after `mbsync`: it refreshes everything for the same single lookup per album.
+6. **Removed tags:** the plugin only deletes tags it removed itself, never one written by Picard or by hand. Which
+   ones are still to be deleted is kept in the database (`firstreleasedate_clear_tags`) until a write of the file
+   succeeds, so a locked file or `import.write: no` cannot leave a stale tag behind for good; the next write (any
+   `beet write`, import, `mbsync`, or `beet firstreleasedate`, which retries on its own) finishes the job.
 
 Only tracks matched with MusicBrainz are handled (`data_source` MusicBrainz, or empty for old imports). Discogs,
 Spotify and other sources also store their ids in `mb_trackid`/`mb_albumid`; the plugin never sends those to
-MusicBrainz and leaves their fields and tags alone.
+MusicBrainz and leaves their fields and tags alone. Exception: a track that is **re-imported** with another source
+after it was matched with MusicBrainz loses this plugin's fields (and its tags on the next write) - they described
+the MusicBrainz recording, not the new match.
 
 ### Why "first track release" is only a hint
 
@@ -135,6 +149,7 @@ firstreleasedate:
 | `original_recording_first_release_date` / `_year`, `mb_original_recordingid` | `ORIGINAL_RECORDING_FIRSTRELEASEDATE` | only if this recording is a remix / edit / remaster **of** an earlier recording (MusicBrainz relationship): the first release of that source |
 | `recording_first_release_suspect` | – | `1` on compilations when the date is the same as or later than the compilation's own date (often an unmerged recording at MusicBrainz) |
 | `recording_version_unlinked` | – | `1` when the recording calls itself a remix/edit/remaster (MusicBrainz disambiguation) but has no link to its source yet |
+| `firstreleasedate_clear_tags` | – | bookkeeping: tags the plugin removed from the database that still have to be deleted from the file (set until a write succeeds) |
 
 The `*_year` fields are computed from the dates (never stored), so they always agree with the date and the file tag;
 `0` means unknown, like beets' own `year`, and is shown as empty text.
@@ -146,9 +161,13 @@ Tags: Vorbis/FLAC/APE as above, ID3 `TXXX:<name>`, MP4 `----:com.apple.iTunes:<n
 * **Import:** dates are filled automatically, see [How it works](#how-it-works).
 * **Existing library:** `beet firstreleasedate [-n] [QUERY]` – one release lookup per album (singletons: one recording
   lookup each); only this plugin's fields and tags change, a second run changes nothing. `-n` / `--pretend` only shows
-  what would change. Albums from other data sources are counted (`other_source`) and skipped. The last line is a
-  summary: `FIRSTRELEASEDATE-RESULT albums=…, tracks=…, changed=…, no_date=…, suspect=…, original=…, other_source=…`
-  (plus `lookup_failed=…` when a MusicBrainz request failed; stored values are then kept).
+  what would change. Tracks are found on the release like beets' `mbsync` does it (release track id, else recording
+  id, several copies of a recording told apart by disc and track number); a track that is not on the release as
+  MusicBrainz has it now (re-entered tracklist, merged release) is skipped and counted as `unmatched` - its values
+  stay, unknown is not "no date". Albums from other data sources are counted (`other_source`) and skipped. The last
+  line is a summary: `FIRSTRELEASEDATE-RESULT albums=…, tracks=…, changed=…, no_date=…, suspect=…, original=…,
+  other_source=…, unmatched=…` (plus `lookup_failed=…` when a MusicBrainz request failed - stored values are then
+  kept - and `tag_retry=…` when a tag deletion that failed earlier was written again). Run it after `mbsync`, too.
 * **Undo:** `beet firstreleasedate --remove [-n] [QUERY]` removes all fields of the plugin from the database and
   deletes its tags from the files (beets' `modify field!` only clears the database); running the fill again restores
   everything.
@@ -164,10 +183,23 @@ Tags: Vorbis/FLAC/APE as above, ID3 `TXXX:<name>`, MP4 `----:com.apple.iTunes:<n
   | `V` | remix/edit/remaster without a link to its source |
   | `M` | linked as identical, merge at MusicBrainz: an earlier copy is linked with the deprecated "first track release" or "remaster" relationship. Checked for the tracks whose version links are followed (`follow_versions`) and tracks with a stored source |
   | `S` | the date only comes from Bootleg, Promotion or Pseudo-Release releases (MusicBrainz counts every status except Cancelled); shows the earliest regular date. Checked for tracks older than their regular album; `--status` checks every track of the query |
+  | `I` | an ISRC of the track was assigned in an earlier year than its stored first release date; shows the ISRC year, the stored date and `https://musicbrainz.org/isrc/<ISRC>`. Checked for **every** track of the query, without any request (see below) |
 
   `C` (own version), `E` (earlier only in the same year) and `D` (nothing earlier – usually really first released
-  there) are counted, not listed; the last line counts every class (`CANDIDATES-RESULT A=…, …, failed=…`). After
-  the edit at MusicBrainz, `beet firstreleasedate` picks up the new data.
+  there) are counted, not listed; the last line counts every class (`CANDIDATES-RESULT A=…, …, failed=…,
+  too_many_releases=…`). `failed` counts tracks whose check could not be completed because a MusicBrainz request
+  failed (nothing is concluded from half the evidence - run it again); `too_many_releases` counts tracks with more
+  than 300 releases, whose status check (`S`) is skipped and shown as `[S?]`. After the edit at MusicBrainz,
+  `beet firstreleasedate` picks up the new data.
+
+  **Class `I` - the ISRC year.** Characters 6-7 of an ISRC (`SE-AYD-74-15011`) are the year the code was assigned
+  (`YY`; read as 19YY when above 30, else 20YY - a heuristic: ISRCs exist since 1986, older recordings got their
+  codes later; a code dated in the future is ignored). The track's ISRCs come from beets' `isrc` field (several
+  separated by `;`). When the earliest ISRC year is before the year of the stored first release date, the track is
+  listed. Example: ABBA "Waterloo (German version)", ISRC `SEAYD7415011`, stored 1992 - the song came out in 1974.
+  The ISRC page lists every recording with that code; the usual fix is merging duplicate recordings or adding the
+  missing earlier release. The ISRC year is the **assignment** year, not a release date: a recording made in 1974
+  but first released in 1992 is rightly 1992. It is evidence to check, never applied to any date.
 * `beet write` works for the plugin's tags (beets normally compares only its own fixed fields when deciding what to
   write; the plugin registers its two tags there).
 
@@ -229,7 +261,7 @@ so the plugin deliberately does not do that.
 * `--candidates` per listed suspect track: one search, one ISRC lookup plus one per ISRC (max. 3), and the work's
   recordings (100 per request, up to `max_work_recordings`, each work only once); one recording lookup per track
   in `follow_versions` scope (compilations by default) for class `M`; one to three release browses per track for
-  class `S`.
+  class `S`. Class `I` needs no request at all.
 * All requests go through beets' own MusicBrainz client, so beets' rate limit (1 request per second on the public
   server), retries, user agent and server settings from your `musicbrainz:` config apply. Filling a large library
   takes a while – that is intended. A failed lookup is logged and skipped, it never aborts an import.
@@ -248,8 +280,12 @@ so the plugin deliberately does not do that.
 | Classical / multi-movement works | each movement is its own recording; the date is that recording's first release. Work check capped. |
 | No date at MusicBrainz | no value; players fall back to the album date |
 | Discogs, Spotify, … matches | skipped, nothing changed |
-| `mbsync` | updates and adds dates; see Limitations for removed ones |
+| Re-matched from MusicBrainz to Discogs & co. (re-import) | this plugin's fields are removed, its tags on the next write |
+| Track no longer on the release (re-entered tracklist, merged release) | `beet firstreleasedate` skips it (`unmatched`), nothing is removed |
+| `mbsync` | updates, adds and removes dates and suspect marks of albums; no version links - run `beet firstreleasedate` afterwards |
 | `beet update` | reads the tags back; a date the plugin removed is also gone from the file |
+| Locked file, `import.write: no` | the removed tag stays in the file until the next successful write, which deletes it (the database remembers it) |
+| ISRC from 1974, first release 1992 | listed as class `I` to check; nothing is changed |
 
 ## Limitations
 
@@ -259,13 +295,15 @@ so the plugin deliberately does not do that.
   tell it apart from a separately listed duplicate).
 * Remixes and edits are separate recordings at MusicBrainz; their source is only found when the relationship is
   entered there (`recording_version_unlinked` lists the ones without).
-* `mbsync` sends no event after applying data, so a date MusicBrainz no longer supports stays until the next
-  `beet firstreleasedate` (which costs the same single release lookup per album) or re-import.
+* `mbsync` does not follow version links and does not check singletons: an original date stays (unless the new
+  own date rules it out) until the next `beet firstreleasedate` (the same single release lookup per album) or
+  re-import. Run `beet firstreleasedate` after `mbsync`.
 * The work check only sees recordings linked to a work, and for huge works only the first `max_work_recordings`.
   Its evidence (`W`) is a reason to look, not a proof: same artist, same work and similar length can still be a
   different take.
-* With `import.write: no`, a removed date stays in the file until the plugin removes it in a run that writes
-  (`beet firstreleasedate`, or `--remove`).
+* With `import.write: no` (or a locked file), a removed date stays in the file until a write succeeds
+  (`beet write`, `beet firstreleasedate` with writing on, or `--remove`); until then `beet update` reads it back.
+* Class `I` relies on labels assigning ISRCs as the standard says; the century is a heuristic (YY above 30 = 19YY).
 * Uses beets internals (`beetsplug._utils.musicbrainz`, the `mb_track_extract` event, `Item._media_tag_fields`);
   a future beets release may require an update of the plugin.
 
