@@ -867,10 +867,24 @@ def lucene_phrase(value: str) -> str:
     return '"' + re.sub(r'(["\\])', r"\\\1", value or "") + '"'
 
 
+IN_WORD_PUNCTUATION_RE = re.compile(r"(?<=\w)[^\w\s]+(?=\w)")
+
+
+def title_variants(title: str) -> list[str]:
+    """The title and its spellings without in-word punctuation - removed and replaced by a space: "Don't Let Me Down"
+    → also "Dont Let Me Down" and "Don t Let Me Down". MusicBrainz' phrase search treats them as different titles
+    (checked live: 404 vs 2 results for The Beatles), `title_key` as the same. Only variants that differ."""
+    variants = [title, IN_WORD_PUNCTUATION_RE.sub("", title), IN_WORD_PUNCTUATION_RE.sub(" ", title)]
+    return list(dict.fromkeys(v for v in variants if v))
+
+
 def adoption_query(artist_id: str, title: str) -> str:
-    """MusicBrainz search for the recordings of one artist with this title as a phrase - both terms required (beets'
-    own `search` joins its terms with OR: a million results for a common title)."""
-    return f"arid:{lucene_phrase(artist_id)} AND recording:{lucene_phrase(title)}"
+    """MusicBrainz search for the recordings of one artist with this title as a phrase (or one of its spelling
+    variants) - both terms required (beets' own `search` joins its terms with OR: a million results for a common
+    title). One query, so MusicBrainz' `count` covers all variants."""
+    phrases = [lucene_phrase(v) for v in title_variants(title)]
+    recording = phrases[0] if len(phrases) == 1 else "(" + " OR ".join(phrases) + ")"
+    return f"arid:{lucene_phrase(artist_id)} AND recording:{recording}"
 
 
 def adoption_related(item, results) -> list[dict]:
@@ -1616,8 +1630,8 @@ class FirstReleaseDatePlugin(BeetsPlugin):
 
     def _adoption_search(self, item) -> tuple[list[dict], bool]:
         """Adoption: (recordings of the track's first artist whose title contains its base title as a phrase,
-        complete?) - `adoption_query`, 100 per request, at most ADOPTION_SEARCH_PAGES requests, complete when as
-        many results were read as MusicBrainz counts. Only the first artist id is searched: recordings credited to
+        complete?) - `adoption_query`, 100 per request, at most ADOPTION_SEARCH_PAGES requests, complete only when
+        MusicBrainz reports a valid count and exactly that many results were read. Only the first artist id is searched: recordings credited to
         the other artists reach the conflict check only through this search, which can only add blocks. Cached for
         the run; a failed first request raises LookupFailed (and is not repeated in this run), a failed later one
         leaves the results incomplete."""
@@ -1634,9 +1648,11 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                                                 offset=len(results))
                 batch = page.get("recordings") or []
                 results += batch
-                count = int(page.get("count") or 0)
+                count = page.get("count")
+                if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                    break  # no usable count: never complete
                 if len(results) >= count or not batch:  # no extra request when the count is a multiple of 100
-                    complete = len(results) >= count
+                    complete = len(results) == count  # more than counted (data changed meanwhile): incomplete
                     break
         except Exception as exc:  # noqa: BLE001
             self._log.warning("firstreleasedate: search for {0} failed: {1}",

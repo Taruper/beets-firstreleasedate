@@ -220,14 +220,16 @@ class FakeAPI:
     def _get_resource(self, resource, includes=None, **kwargs):
         offset, limit = kwargs.get("offset", 0), kwargs.get("limit", 25)
         if kwargs.get("query"):  # the adoption's phrase search: answers like MusicBrainz, with `count`
-            quoted = re.search(r'recording:"((?:[^"\\]|\\.)*)"', kwargs["query"]).group(1)
-            title = re.sub(r"\\(.)", r"\1", quoted)
+            recording = kwargs["query"].split(" AND recording:", 1)[1]
+            titles = [re.sub(r"\\(.)", r"\1", q) for q in re.findall(r'"((?:[^"\\]|\\.)*)"', recording)]
+            title = titles[0]
             self.calls.append(("phrase-search", title, offset))
             self.queries.append(kwargs["query"])
             if self.search_fails:
                 raise OSError("503")
-            data = self.searches.get(title, [])
-            return {"count": self.counts.get(title, len(data)), "recordings": data[offset:offset + limit]}
+            data = list({rec["id"]: rec for t in titles for rec in self.searches.get(t, [])}.values())
+            count = self.counts.get(title, len(data))  # None: MusicBrainz sent no count
+            return {**({} if count is None else {"count": count}), "recordings": data[offset:offset + limit]}
         self.calls.append((resource, kwargs.get("work") or kwargs.get("recording"), kwargs.get("offset")))
         if resource == "recording":
             data = self.works.get(kwargs["work"], [])
@@ -2070,7 +2072,9 @@ def test_lucene_phrase_escapes_quotes_and_backslashes_only():
     api = FakeAPI(searches={plain: [search_rec("r", "1990", plain, 1, ("a",))]})
     plugin = plugin_with(api)
     assert plugin._adoption_search(Item(title=plain, mb_artistid="a"))[0][0]["id"] == "r"  # the phrase round-trips
-    assert api.queries == ['arid:"a" AND recording:"Say \\"Hi\\" \\\\ AC/DC & ~ ^ * ? : ! + || &&"']
+    assert api.queries == ['arid:"a" AND recording:("Say \\"Hi\\" \\\\ AC/DC & ~ ^ * ? : ! + || &&" OR '
+                           '"Say \\"Hi\\" \\\\ ACDC & ~ ^ * ? : ! + || &&" OR '
+                           '"Say \\"Hi\\" \\\\ AC DC & ~ ^ * ? : ! + || &&")']
 
 
 def phrase_api(count, read=None):
@@ -2161,3 +2165,59 @@ def test_same_year_partial_dates_only_reduce_the_date_to_the_year(film_date, exp
     choice = film_case(other_length, album=["t1"], film=["t1"])
     assert (choice[0] if expected == "no" else choice) == expected
 
+
+
+# review of the phrase search: spelling variants, valid counts
+
+def test_adoption_query_adds_spellings_without_in_word_punctuation():
+    # live 2026-11-29, The Beatles: "Don't Let Me Down" count 404, "Dont Let Me Down" 2, the OR of all three 406
+    assert fr.adoption_query("b", "Don't Let Me Down") == (
+        'arid:"b" AND recording:("Don\'t Let Me Down" OR "Dont Let Me Down" OR "Don t Let Me Down")')
+    assert fr.adoption_query("b", "Young, Gifted and Black") == 'arid:"b" AND recording:"Young, Gifted and Black"'
+    assert fr.title_variants("Don’t Stop") == ["Don’t Stop", "Dont Stop", "Don t Stop"]
+    assert fr.title_variants("AC/DC Re-Make") == ["AC/DC Re-Make", "ACDC ReMake", "AC DC Re Make"]
+    assert fr.adoption_query("b", 'Say "Don\'t"') == (
+        'arid:"b" AND recording:("Say \\"Don\'t\\"" OR "Say \\"Dont\\"" OR "Say \\"Don t\\"")')
+
+
+def beatles_case(variant_disambiguation, variant_date="1970"):
+    """The track "Don't Let Me Down" (2000 compilation), the 1969 single (Official, same length, same audio), and a
+    "Dont Let Me Down" recording sharing the AcoustID - only found through the spelling variant."""
+    title = "Don't Let Me Down"
+    api = FakeAPI(searches={title: [search_rec("single", "1969-04-11", title, 214000, ("beatles",))],
+                            "Dont Let Me Down": [search_rec("variant", variant_date, "Dont Let Me Down", 214000,
+                                                            ("beatles",), disambiguation=variant_disambiguation)]},
+                  releases={"single": [release("get-back", "Official", "1969-04-11")],
+                            "variant": [release("v", "Official", variant_date)]},
+                  recordings={"own": {"title": title, "first_release_date": "2000"}})
+    plugin = plugin_with(api, acoustid=acoustid_server({"own": ["t"], "single": ["t"], "variant": ["t"]}),
+                         acoustid_mode="adopt", follow_versions="no")
+    item = adopt_item(mb_trackid="own", title=title, mb_artistid="beatles", length=214.0,
+                      **{fr.DATE_FIELD: "2000"})
+    return plugin.original_fields(item)
+
+
+def test_a_conflicting_spelling_variant_is_found():
+    assert beatles_case("live") == {}  # "Dont Let Me Down" (live) shares the AcoustID: conflicting evidence
+    assert beatles_case("") == {}  # the same version from 1970 is a candidate too: the years disagree
+    assert beatles_case("", "2005") == {fr.ORIG_DATE_FIELD: "1969-04-11", fr.ORIG_ID_FIELD: "single",
+                                        fr.ORIG_SOURCE_FIELD: "acoustid"}  # the same version, later: no matter
+
+
+@pytest.mark.parametrize("count, complete", [
+    (None, False),  # MusicBrainz sent no count
+    (2, False),  # fewer counted than delivered: the data changed between requests
+    (0, False),  # a zero count with results
+    (-1, False), ("3", False), (True, False),  # not a usable count
+    (3, True),
+])
+def test_only_a_valid_count_read_in_full_is_complete(count, complete):
+    api = heptones_api()
+    api.counts[YGB] = count
+    results, done = plugin_with(api)._adoption_search(adopt_item())
+    assert len(results) == 3 and done is complete
+
+
+def test_a_zero_count_without_results_is_complete():
+    api = FakeAPI(counts={"Nothing": 0})
+    assert plugin_with(api)._adoption_search(Item(title="Nothing", mb_artistid="a")) == ([], True)
