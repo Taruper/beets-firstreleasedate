@@ -1072,8 +1072,9 @@ class FakeResponse:
         return self.data
 
 
-def acoustid_server(links, status=200, answer=None, fail=None):
-    """Fake AcoustID: `links` {recording id: [AcoustID track ids]}; `fail`: exception to raise (timeout & co.)."""
+def acoustid_server(links, status=200, answer=None, fail=None, omit=()):
+    """Fake AcoustID: `links` {recording id: [AcoustID track ids]}; like the real service it lists every requested
+    id (unknown ones with "tracks": []), except those in `omit`; `fail`: exception to raise (timeout & co.)."""
     calls = []
 
     def get(url, params=None, timeout=None, headers=None):
@@ -1083,7 +1084,7 @@ def acoustid_server(links, status=200, answer=None, fail=None):
             raise fail
         data = answer if answer is not None else {
             "status": "ok", "mbids": [{"mbid": m, "tracks": [{"id": t} for t in links.get(m, ())]}
-                                      for m in mbids if m in links]}
+                                      for m in mbids if m not in omit]}
         return FakeResponse(status, data)
 
     get.calls = calls
@@ -1627,3 +1628,23 @@ def test_remove_cleans_the_database_even_when_the_file_is_missing(lib, tmp_path,
     assert not any(f in stored.keys() for f in fr.STORED_FIELDS)
     assert fr.pending_tags(stored) == {fr.DATE_FIELD, fr.ORIG_DATE_FIELD}  # deleted on the next successful write
     assert "tags pending (file not readable)" in capsys.readouterr().out
+
+
+def test_acoustid_answer_missing_a_requested_recording_is_malformed():
+    client = fr.AcoustIDClient(ListLog(), get=acoustid_server({"a": ["t"]}, omit={"b"}), interval=0)
+    assert client.tracks(["a", "b"]) is None  # unknown - never "b has no AcoustID"
+    assert client.failures == 1
+
+
+def test_recorded_real_acoustid_answer():
+    # tests/fixtures/acoustid_list_by_mbid.json: the live answer of 2026-11-29 for the two Mac Miller "Cold Feet"
+    # recordings plus a made-up id (AcoustID lists it with "tracks": [])
+    import json
+    import pathlib
+
+    answer = json.loads((pathlib.Path(__file__).parent / "fixtures" / "acoustid_list_by_mbid.json").read_text("utf-8"))
+    unknown = "00000000-0000-4000-8000-000000000000"
+    client = fr.AcoustIDClient(None, get=lambda url, **kwargs: FakeResponse(200, answer), interval=0)
+    tracks = client.tracks([COLD_FEET, COLD_FEET_2011, unknown])
+    assert tracks[COLD_FEET] == {SHARED} and len(tracks[COLD_FEET_2011]) == 2 and tracks[unknown] == frozenset()
+    assert tracks[COLD_FEET] & tracks[COLD_FEET_2011] == {SHARED}

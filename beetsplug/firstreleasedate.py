@@ -342,6 +342,11 @@ class AcoustIDClient:
 
         return requests.get(url, **kwargs)
 
+    @property
+    def exhausted(self) -> bool:
+        """Too many failures in this run: AcoustID is not asked again."""
+        return self.failures >= ACOUSTID_MAX_FAILURES
+
     def _wait(self) -> None:
         if self._last is not None:
             delay = self._last + self._interval - time.monotonic()
@@ -353,7 +358,7 @@ class AcoustIDClient:
         asked - unknown, never "no AcoustID"."""
         mbids = list(dict.fromkeys(m for m in mbids if m))
         missing = [m for m in mbids if m not in self._cache]
-        if missing and self.failures >= ACOUSTID_MAX_FAILURES:
+        if missing and self.exhausted:
             return None
         for start in range(0, len(missing), ACOUSTID_BATCH):
             chunk = missing[start:start + ACOUSTID_BATCH]
@@ -379,11 +384,15 @@ class AcoustIDClient:
     def _parse(data, chunk: list[str]) -> dict[str, frozenset[str]]:
         if not isinstance(data, dict) or data.get("status") != "ok" or not isinstance(data.get("mbids"), list):
             raise ValueError(f"unexpected answer: {str(data)[:200]}")
-        found = {m: frozenset() for m in chunk}  # a recording AcoustID does not list has no track
+        # AcoustID lists every requested id, an unknown one with "tracks": [] (checked live 2026-11-29): an id missing
+        # from the answer is a malformed answer - unknown, never "no AcoustID"
+        found = {}
         for entry in data["mbids"]:
-            if isinstance(entry, dict) and entry.get("mbid") in found:
+            if isinstance(entry, dict) and entry.get("mbid") in chunk and isinstance(entry.get("tracks", []), list):
                 found[entry["mbid"]] = frozenset(t["id"] for t in entry.get("tracks") or []
                                                  if isinstance(t, dict) and t.get("id"))
+        if set(found) != set(chunk):
+            raise ValueError(f"answer without {sorted(set(chunk) - set(found))}")
         return found
 
 
