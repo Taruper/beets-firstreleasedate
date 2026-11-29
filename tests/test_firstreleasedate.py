@@ -799,6 +799,30 @@ def test_failed_write_keeps_the_tag_removal_pending_until_a_write_succeeds(lib, 
     assert "tag_retry" not in plugin.fill(lib, [], pretend=False)  # idempotent
 
 
+def test_fill_writes_only_its_own_tags_and_leaves_every_other_tag_alone(lib, tmp_path, monkeypatch):
+    # twin test 2026-11-29 on real files: `item.try_write()` rewrote ALL tags from the database - lyrics kept only in
+    # the file were deleted, composers split, genre separators changed. The plugin's commands must touch only its tags.
+    plugin = plugin_with(follow_versions="no")
+    path = wav(tmp_path / "b.wav")
+    media = MediaFile(str(path))
+    media.lyrics, media.composer, media.genre = "[Instrumental]", "A, B, C", "Pop; Indie Pop"
+    media.save()
+    item = BeetsItem.from_path(str(path))
+    item.update({"title": "t", "mb_trackid": "rec", "mb_releasetrackid": "rt", "mb_albumid": "rel",
+                 "data_source": "MusicBrainz", "lyrics": "", "composer": "A", "genre": "Rock"})  # database differs
+    lib.add_album([item])
+    info = AlbumInfo(tracks=[TrackInfo(title="t", track_id="rec", release_track_id="rt",
+                                       **{fr.DATE_FIELD: "1977-02-04"})], album_id="rel", va=False,
+                     data_source="MusicBrainz")
+    monkeypatch.setattr(fr.metadata_plugins, "album_for_id", lambda *a: info)
+    assert plugin.fill(lib, [], pretend=False)["changed"] == 1
+    after = MediaFile(str(path))
+    assert after.recording_first_release_date == "1977-02-04"
+    assert (after.lyrics, after.composer, after.genre) == ("[Instrumental]", "A, B, C", "Pop; Indie Pop")
+    stored = lib.get_item(item.id)
+    assert stored.mtime == stored.current_mtime()  # `beet update` sees no stray change
+
+
 class FailingAPI(FakeAPI):
     """FakeAPI whose requests fail for the given kinds ("get_recording" or a resource such as "isrc")."""
 

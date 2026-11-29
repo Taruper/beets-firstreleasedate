@@ -32,7 +32,9 @@ it and drops it. This plugin keeps it, checks it, and stores it next to beets' o
 
 * **fast** – the date comes with the lookup beets makes anyway; a whole album costs zero additional requests;
 * **non-destructive** – `year`, `original_year`, DATE, YEAR and ORIGINALDATE are never touched, so album dates,
-  paths and album grouping in players stay as they are; everything can be removed again with one command;
+  paths and album grouping in players stay as they are; `beet firstreleasedate` and `--remove` write only the
+  plugin's own two tags into your files and leave every other tag alone; everything can be removed again with one
+  command;
 * **careful** – impossible dates are dropped, doubtful ones are marked instead of "corrected"; no guessing, no
   averages, no dates taken from other artists' recordings;
 * **repeatable** – the same MusicBrainz data always gives the same result; a second run changes nothing;

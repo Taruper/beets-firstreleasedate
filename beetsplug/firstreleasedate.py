@@ -903,7 +903,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             if pending_tags(item) and not pretend and ui.should_write():
                 # an earlier removal whose write failed or was skipped (locked file, `import.write: no`): try again
                 totals["tag_retry"] = totals.get("tag_retry", 0) + 1
-                if item.try_write():
+                if self._write_own_tags(item):
                     item.store()
             return
         totals["changed"] += 1
@@ -920,8 +920,45 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         for field in stale:
             del item[field]
         if ui.should_write():
-            item.try_write()  # a successful write also clears the pending tag deletions
+            self._write_own_tags(item)  # a successful write also clears the pending tag deletions
         item.store()
+
+    def _write_own_tags(self, item) -> bool:
+        """Write ONLY this plugin's tags into the item's file and leave every other tag exactly as it is.
+
+        `item.try_write()` would rewrite all tags from the beets database. Wherever database and file have drifted
+        apart (lyrics kept only in the file, multi-value composers, genre separators …) that silently changes tags
+        this plugin has nothing to do with – found in a twin test on real files (2026-11-29). Import, mbsync,
+        `beet write` and `beet modify` still write everything, as beets always does; this only concerns the plugin's
+        own commands. A tag is only deleted when this plugin removed the field itself (pending deletion)."""
+        from beets.util import syspath
+        from mediafile import MediaFile, UnreadableFileError
+
+        try:
+            media = MediaFile(syspath(item.path))
+            pending = pending_tags(item)
+            changed = False
+            for field in TAG_FIELDS:
+                value = item.get(field) or None
+                if field == ORIG_DATE_FIELD and value and not original_is_earlier(item.get(DATE_FIELD), value):
+                    value = None  # never write an original that is not strictly earlier than the own date
+                current = getattr(media, field, None) or None
+                if value:
+                    if current != value:
+                        setattr(media, field, value)
+                        changed = True
+                elif current and field in pending:
+                    delattr(media, field)
+                    changed = True
+            if changed:
+                media.save()
+                item.mtime = item.current_mtime()  # beets' own bookkeeping, so `beet update` sees no stray change
+        except (UnreadableFileError, OSError) as exc:
+            self._log.warning("firstreleasedate: could not write tags of {0}: {1}", item.path, exc)
+            return False
+        if PENDING_FIELD in item.keys():
+            del item[PENDING_FIELD]
+        return True
 
     def _search(self, item):
         for attempt in range(3):  # MusicBrainz answers 503 when busy – wait and try again

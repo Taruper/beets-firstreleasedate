@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-29
+
+### Fixed
+
+- `beet firstreleasedate` (refresh) wrote the whole item back with `item.try_write()`, so every tag where the beets
+  database and the file had drifted apart was rewritten as well (found in a test on real files: lyrics kept only in
+  the file were deleted, composers split, genre separators changed). The plugin's own commands now write **only its
+  own tags** and leave every other tag exactly as it is; a tag is only deleted when the plugin removed the field
+  itself. Import, `mbsync`, `beet write` and `beet modify` still write all tags, as beets always does.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added
