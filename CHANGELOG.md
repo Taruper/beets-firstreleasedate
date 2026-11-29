@@ -20,18 +20,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New option `acoustid: list | adopt | off` (default `list`). `off` never asks AcoustID.
 - `acoustid: adopt` (opt-in): on import and `beet firstreleasedate`, a **suspect** track gets an earlier recording's
   date as original when two independent signals agree - a shared AcoustID track id and the same song by name
-  (exactly the same artist MBIDs and title) - and: every earlier recording sharing the AcoustID has the same
-  normalised disambiguation and exactly the same version words (including "1962 recording", "new recording",
-  remake, studio, orchestra, a year); the recording adopted from has a known length within ±5 s and a date from an
+  (exactly the same artist MBIDs and title) - and: every recording of the same artists and base title that shares
+  the AcoustID (any year, any title notes) has the same normalised disambiguation and exactly the same version words
+  (including "1962 recording", "new recording", remake, studio, orchestra, a year); the recording adopted from has a known length within ±5 s and a date from an
   Official release at least a calendar year earlier; all qualifying recordings agree on the year; and no
   non-qualifying recording sharing the AcoustID (bootleg-only, another length) may be earlier. Trimmed re-releases
   stay class `F` (list only). Stored as `original_recording_first_release_date` + `mb_original_recordingid` with the
   new marker field `original_recording_source = acoustid`; MusicBrainz' own date field is never changed, and a
   MusicBrainz relationship always comes first.
 - Adopted values are recomputed on every refresh and re-import and only removed on a definite answer (a stored source
-  the search missed is looked up directly). When AcoustID or MusicBrainz cannot be asked they are kept - but only on
-  the same recording, and only while at least a calendar year earlier; a relationship-based original then follows
-  MusicBrainz' answer. `mbsync` drops an adopted value when the track is no longer suspect or matched with another
+  the search missed is looked up directly, also on a re-import of the same files; a deleted source is a definite
+  answer, a merged one is followed). When AcoustID or MusicBrainz cannot be asked they are kept - but only on the
+  same recording, only while the track is still suspect and at least a calendar year earlier; a relationship-based
+  original then follows MusicBrainz' answer, an original date of unknown origin (file tag only) stays. `mbsync` drops an adopted value when the track is no longer suspect or matched with another
   recording, `--remove` removes the marker too. After three AcoustID failures in a run, `adopt` makes no further
   requests for it; an unexpected error in the adoption of one track is logged and never stops an import or refresh.
 - `--candidates`: class `FA` lists the tracks with a date adopted via AcoustID ("merge/link at MusicBrainz"), without
@@ -55,7 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Release browses and recording searches are cached for the run; a failed search is not repeated in the same run,
   and the plugin no longer waits 10 + 20 s on top of beets' own retries.
 - `--remove` on a missing or unreadable file removes the database fields anyway and deletes the tags on the next
-  successful write (counted as an error).
+  successful write (counted as an error); with an unmounted library, a `beet update` before that write brings the
+  values back.
 
 ## [0.2.1] - 2026-11-29
 

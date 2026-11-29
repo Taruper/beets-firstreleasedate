@@ -132,17 +132,19 @@ point at the same earlier recording - and all of these hold:
 
 * the track is marked suspect (a compilation date that is not earlier than the compilation) and does not call itself
   a remix, edit, mix or remaster (those belong linked at MusicBrainz, see `V`);
-* every earlier recording sharing the AcoustID has the same disambiguation (compared without case and punctuation)
-  and exactly the same version words as the track (live, demo, acoustic, instrumental, remaster, radio edit, single
-  version, "1962 recording", "recorded 1975", "new recording", remake, studio, orchestra, a year, "... 's
-  Version", ...). A single mis-submitted fingerprint can link a re-recording by the same artist, so anything else is
-  treated as conflicting evidence, and nothing is adopted;
+* every recording of the same artists and base title that shares the AcoustID - whatever its year or title notes,
+  "Song (1998 re-recording)" as much as a later "Song" with the disambiguation "re-recording" - has the same
+  disambiguation (compared without case and punctuation) and exactly the same version words as the track (live,
+  demo, acoustic, instrumental, remaster, radio edit, single version, "1962 recording", "recorded 1975", "new
+  recording", remake, studio, orchestra, a year, "... 's Version", ...). A single mis-submitted fingerprint can link
+  a re-recording by the same artist, so anything else is treated as conflicting evidence, and nothing is adopted.
+  This also means a remaster that shares the AcoustID blocks the adoption;
 * the recording adopted from has a known length within ±5 s of the track's (a trimmed or extended release is an
   edit: listed as `F`, not adopted), and its date comes from an **Official** release (not only a Bootleg, Promotion
   or Pseudo-Release) at least one calendar year earlier than the track's own date;
 * all recordings that qualify agree on the year (if their full dates differ, only the year is adopted), and no
   recording sharing the AcoustID that does not qualify (bootleg-only, another length) may be earlier; otherwise the
-  track is only listed. More than 30 earlier recordings with the same title are not decided at all.
+  track is only listed. More than 30 recordings of the same artists and base title are not decided at all.
 
 An adopted date is stored like a remix source: `original_recording_first_release_date`, `mb_original_recordingid`,
 and the marker `original_recording_source = acoustid`; the tag `ORIGINAL_RECORDING_FIRSTRELEASEDATE` is written, so
@@ -154,17 +156,22 @@ data and drops the adopted value.
 Every refresh (`beet firstreleasedate`, re-import) decides afresh, and an adopted value is only removed on a
 definite answer: AcoustID answered and the two recordings no longer share a track, the track is no longer suspect,
 MusicBrainz now has a relationship, the rule above no longer holds, or `acoustid` is set to `list` or `off`. When
-the search does not return the stored source recording, it is looked up directly instead of being dropped. When
-MusicBrainz or AcoustID cannot be asked (or a release status cannot be told), the stored adopted value is kept and
-must still be at least a calendar year earlier; a relationship-based original then follows MusicBrainz' answer. A
-re-import onto **another** recording drops an adopted value it cannot re-check. `mbsync` makes no requests; it drops
+the search does not return the stored source recording, it is looked up directly instead of being dropped (also on
+a re-import of the same files: the plugin reads the stored source from the library row with the same path); a source
+recording that MusicBrainz has deleted (404) is a definite answer, one merged into another recording is followed to
+it. When MusicBrainz or AcoustID cannot be asked (or a release status cannot be told), the stored adopted value is
+kept while the fresh data still marks the track suspect, and must still be at least a calendar year earlier; a
+relationship-based original then follows MusicBrainz' answer, while an original date of unknown origin (a tag read
+from the file, no source in the database) stays. A re-import onto **another** recording drops an adopted value it
+cannot re-check. `mbsync` makes no requests; it drops
 an adopted value when the new data no longer marks the track suspect or matches another recording. `--remove`
 removes the marker with all other fields.
 
 Cost of `adopt` (suspect tracks only, on every import and refresh): the recording lookup (shared with
 `follow_versions`), one MusicBrainz search (a failed search is not repeated in the same run), a lookup of a stored
-source the search missed, AcoustID requests (10 recording ids each) and one release browse (up to 3 pages of 100)
-per candidate sharing an AcoustID with the same length.
+source the search missed, AcoustID requests for every recording of the same artists and base title (10 ids each,
+at most 30 recordings: up to 4 requests) and one release browse (up to 3 pages of 100) per earlier candidate sharing
+an AcoustID with the same length.
 
 ## Compared to other plugins
 
@@ -249,7 +256,9 @@ Tags: Vorbis/FLAC/APE as above, ID3 `TXXX:<name>`, MP4 `----:com.apple.iTunes:<n
 * **Undo:** `beet firstreleasedate --remove [-n] [QUERY]` removes all fields of the plugin from the database and
   deletes its tags from the files (beets' `modify field!` only clears the database); running the fill again restores
   everything. A missing or unreadable file is counted as an error, but its database fields are removed anyway and
-  its tags are deleted on the next successful write.
+  its tags are deleted on the next successful write. Careful with an unmounted library (network share, external
+  disk): the tags stay in the files until then, and a `beet update` before the next write reads them back into the
+  database.
 * **MusicBrainz work list:** `beet firstreleasedate --candidates [--all] [--status] [QUERY]` – read-only, it never
   changes a field, a file or MusicBrainz; a human decides and edits. Each entry has a class, the evidence, what the
   MusicBrainz guidelines say to do, and links:
