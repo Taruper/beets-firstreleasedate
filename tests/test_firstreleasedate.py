@@ -2117,6 +2117,33 @@ def test_adoption_search_failures():
     assert len(down.calls) == 1  # a failed first page is not repeated in this run
 
 
+def incomplete_case(extra=(), releases=None, **links):
+    """The Heptones case, but MusicBrainz counts 500 results for the phrase and only the usual 3 were read."""
+    api = heptones_api()
+    api.searches[YGB] = api.searches[YGB] + list(extra)
+    api.counts[YGB] = 500
+    api.releases.update(releases or {})
+    plugin = plugin_with(api, acoustid=acoustid_server({**HEPTONES_ACOUSTIDS, **links}), acoustid_mode="adopt",
+                         follow_versions="no")
+    try:
+        return plugin.original_fields(adopt_item())
+    except fr.AdoptionUnknown:
+        return "unknown"
+
+
+def test_an_incomplete_search_still_decides_conflicts_but_never_adopts():
+    assert incomplete_case() == "unknown"  # would adopt: more results could add a conflict
+    live = search_rec("live", "1997", YGB, 154000, (HEPTONES,), disambiguation="live")
+    assert incomplete_case([live], live=[HEPTONES_FP]) == {}  # another version shares: a conflict either way
+    film = search_rec("film", "1990", f"{YGB} (From the film X)", 154000, (HEPTONES,))
+    assert incomplete_case([film], film=[HEPTONES_FP]) == {}  # earlier year, does not qualify
+    other_year = search_rec("other", "1993", YGB, 153000, (HEPTONES,))
+    assert incomplete_case([other_year], {"other": [release("o", "Official", "1993")]}, other=[HEPTONES_FP]) == {}
+    assert incomplete_case(**{HEPTONES_1995: ["x"]}) == {}  # nothing shares an AcoustID
+    bootleg = {HEPTONES_1995: [release("boot", "Bootleg", "1995")]}
+    assert incomplete_case(releases=bootleg) == "unknown"  # nothing qualifies (yet)
+
+
 @pytest.mark.parametrize("film_date, expected", [
     ("1990", ("adopt", "album", "1990")),  # the same year, maybe earlier: the year only
     ("1990-05", ("adopt", "album", "1990")),

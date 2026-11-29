@@ -925,6 +925,7 @@ def same_length(item, rec: dict) -> bool:
 
 
 ADOPT, NO, UNKNOWN = "adopt", "no", "unknown"
+DEFINITE = ("conflict:", "no shared AcoustID:")  # "no" reasons that more search results could not change
 
 
 def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, official,
@@ -947,10 +948,10 @@ def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, offi
     `acoustids`: {recording id: AcoustID track ids} for the track and the pool."""
     own_ids = acoustids.get(item.get("mb_trackid")) or frozenset()
     if not own_ids:
-        return NO, None, "the track has no AcoustID"
+        return NO, None, "no shared AcoustID: the track has none"
     shared = [rec for rec in pool if own_ids & (acoustids.get(rec["id"]) or frozenset())]
     if not shared:
-        return NO, None, "no earlier recording shares an AcoustID"
+        return NO, None, "no shared AcoustID: no earlier recording shares one"
     own_words = words(DIFFERENT_VERSION_RE, f"{item.get('title') or ''} {own_rec.get('disambiguation') or ''}")
     own_disambiguation = normalised(own_rec.get("disambiguation"))
     pool_ids = {rec["id"] for rec in shared}
@@ -960,7 +961,7 @@ def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, offi
     for rec in [*shared, *others_sharing]:
         if (normalised(rec.get("disambiguation")) != own_disambiguation or own_words
                 != words(DIFFERENT_VERSION_RE, f"{rec.get('title') or ''} {rec.get('disambiguation') or ''}")):
-            return NO, None, "another version shares the AcoustID"
+            return NO, None, "conflict: another version shares the AcoustID"
     qualifying, others = [], []
     for rec in shared:
         if not same_length(item, rec):
@@ -973,7 +974,7 @@ def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, offi
     if not qualifying:
         return NO, None, "no recording sharing the AcoustID qualifies"
     if len({year_of(r["first_release_date"]) for r in qualifying}) != 1:
-        return NO, None, "the recordings disagree on the year"
+        return NO, None, "conflict: the recordings disagree on the year"
     best = min(qualifying, key=lambda r: _sort_key(parse_date(r["first_release_date"])))
     best_date = parse_date(best["first_release_date"])
     qualifying_ids = {rec["id"] for rec in qualifying}
@@ -1242,8 +1243,8 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         pool = adoption_pool(item, related)
         if not pool:
             return {}  # nothing earlier to adopt from: a definite answer
-        if not complete or len(related) > ACOUSTID_MAX_POOL:
-            # the conflict check cannot see everything: only a definite "nothing shares an AcoustID" is an answer
+        if len(related) > ACOUSTID_MAX_POOL:
+            # too many to compare: only a definite "no earlier candidate shares an AcoustID" is an answer
             if len(pool) > ACOUSTID_MAX_POOL:
                 raise AdoptionUnknown(f"{len(pool)} earlier recordings with the same title - not decided")
             acoustids = self._acoustid_client().tracks([item.get("mb_trackid"), *(rec["id"] for rec in pool)])
@@ -1252,12 +1253,15 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             own_ids = acoustids.get(item.get("mb_trackid")) or frozenset()
             if not any(own_ids & (acoustids.get(rec["id"]) or frozenset()) for rec in pool):
                 return {}
-            raise AdoptionUnknown(f"{len(related)} recordings with the same title"
-                                  + ("" if complete else ", search incomplete") + " - not decided")
+            raise AdoptionUnknown(f"{len(related)} recordings with the same title - not decided")
         acoustids = self._acoustid_client().tracks([item.get("mb_trackid"), *(rec["id"] for rec in related)])
         if acoustids is None:
             raise AdoptionUnknown("AcoustID")
         verdict, rid, info = adoption_choice(item, own_rec, pool, acoustids, self._official, related)
+        if not complete and not (verdict == NO and info.startswith(DEFINITE)):
+            # MusicBrainz has more results than were read: they can only add conflicts - a conflict (or "nothing
+            # shares") is definite, an adoption or "nothing qualifies" is not
+            raise AdoptionUnknown(f"search incomplete - {info if verdict != ADOPT else 'adoption'} not decided")
         if verdict == UNKNOWN:
             raise AdoptionUnknown(info)
         if verdict != ADOPT:
