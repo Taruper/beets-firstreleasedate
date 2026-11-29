@@ -20,17 +20,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counted as a failed check.
 - New option `acoustid: list | adopt | off` (default `list`). `off` never asks AcoustID.
 - `acoustid: adopt` (opt-in): on import and `beet firstreleasedate`, a **suspect** track gets an earlier recording's
-  date as original when two independent signals agree - a shared AcoustID track id and the same song by name
-  (exactly the same artist MBIDs and title) - and: every recording of the same base title credited to at least one
-  of the track's artists that shares the AcoustID (any year, any title notes, "feat." credits included) has the same
+  date as original when two independent signals agree - a shared AcoustID track id and the same song by name (exactly
+  the same artist MBIDs and title) - and: every recording of the same base title credited to at least one of the
+  track's artists that shares the AcoustID (any year, any title notes, "feat." credits included) has the same
   normalised disambiguation and exactly the same version words (including "1962 recording", "new recording", remake,
-  studio, orchestra, a year) and is not earlier than the date adopted; the recording adopted from has a known length
-  within ±5 s and a date from an Official release at least a calendar year earlier; and all qualifying recordings
-  agree on the year. Trimmed re-releases stay class `F` (list only). The search for this check reads up to 3 pages
-  of 100 results; when there are more (or more than 30 recordings of that title) only a definite "nothing shares an
-  AcoustID" is decided, anything else is never adopted. Stored as `original_recording_first_release_date` +
-  `mb_original_recordingid` with the new marker field `original_recording_source = acoustid`; MusicBrainz' own date
-  field is never changed, and a MusicBrainz relationship always comes first.
+  studio, orchestra, a year) and is not from an earlier year than the date adopted (the same year with another or
+  partial date only reduces the adopted date to the year); the recording adopted from has a known length within ±5 s
+  and a date from an Official release at least a calendar year earlier; and all qualifying recordings agree on the
+  year. Trimmed re-releases stay class `F` (list only). The check uses its own phrase search (`arid:"…" AND
+  recording:"…"`, first artist only, up to 3 pages of 100, complete when MusicBrainz' count is read - beets' own
+  search joins the terms with OR and finds a million recordings for a common title); with more results only a
+  conflict (or "nothing shares an AcoustID") is decided, with more than 30 recordings of that title only "no earlier
+  candidate shares an AcoustID" - anything else is never adopted. The work list keeps beets' search. Stored as
+  `original_recording_first_release_date` + `mb_original_recordingid` with the new marker field
+  `original_recording_source = acoustid`; MusicBrainz' own date field is never changed, and a MusicBrainz
+  relationship always comes first.
 - Adopted values are recomputed on every refresh and re-import and only removed on a definite answer (a stored source
   the search missed is looked up directly, also on a re-import of the same files; a deleted source is a definite
   answer, a merged one is followed). When AcoustID or MusicBrainz cannot be asked they are kept - but only on the

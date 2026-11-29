@@ -143,12 +143,17 @@ point at the same earlier recording - and all of these hold:
 * the recording adopted from has a known length within ±5 s of the track's (a trimmed or extended release is an
   edit: listed as `F`, not adopted), and its date comes from an **Official** release (not only a Bootleg, Promotion
   or Pseudo-Release) at least one calendar year earlier than the track's own date;
-* all recordings that qualify agree on the year (if their full dates differ, only the year is adopted), and no
-  recording sharing the AcoustID that does not qualify (bootleg-only, another length) may be earlier; otherwise the
-  track is only listed. That includes recordings outside the candidates: an earlier "Song (From the film X)" with
-  the same audio means the date to adopt may not be the first release. The conflict check reads up to 3 pages of
-  100 search results; when there are more, or more than 30 recordings of that title, only "no earlier recording
-  shares an AcoustID" is decided (nothing adopted, an old value removed) - anything else is never adopted.
+* all recordings that qualify agree on the year, and no recording sharing the AcoustID that does not qualify
+  (bootleg-only, another length) is from an earlier year; otherwise the track is only listed. That includes
+  recordings outside the candidates: a "Song (From the film X)" from an earlier year with the same audio means the
+  date to adopt is not the first release. When dates within that year differ or may be earlier ("1990" next to
+  1990-05-01), only the year is adopted.
+* The conflict check uses its own MusicBrainz search: the recordings of the track's **first** artist whose title
+  contains the base title as a phrase (`arid:"…" AND recording:"…"`, up to 3 pages of 100; recordings credited to the
+  other artists only take part when this search returns them, which can only add blocks). When MusicBrainz counts
+  more results than were read, the extra results could only add conflicts: a conflict found in what was read (or "no
+  earlier recording shares an AcoustID") is decided, an adoption is not. With more than 30 recordings of that title,
+  only "no earlier candidate shares an AcoustID" is decided. Anything undecided is never adopted.
 
 An adopted date is stored like a remix source: `original_recording_first_release_date`, `mb_original_recordingid`,
 and the marker `original_recording_source = acoustid`; the tag `ORIGINAL_RECORDING_FIRSTRELEASEDATE` is written, so
@@ -171,11 +176,11 @@ cannot re-check. `mbsync` makes no requests; it drops an adopted value when the 
 suspect or matches another recording. `--remove` removes the marker with all other fields.
 
 Cost of `adopt` (suspect tracks only, on every import and refresh): the recording lookup (shared with
-`follow_versions`), one to three MusicBrainz search requests (100 results each; a failed search is not repeated in
-the same run), a lookup of a stored source the search missed, AcoustID requests for every recording of the same base
-title by one of the track's artists (10 ids each, at most 30 recordings: up to 4 requests; over that, only the track
-and the earlier candidates) and one release browse (up to 3 pages of 100) per earlier candidate sharing an AcoustID
-with the same length.
+`follow_versions`), one phrase search request (up to three for titles with more than 100 recordings, e.g. Queen's
+"Bohemian Rhapsody" with 205; a failed search is not repeated in the same run), a lookup of a stored source the
+search missed, AcoustID requests for every recording of the same base title by one of the track's artists (10 ids
+each, at most 30 recordings: up to 4 requests; over that, only the track and the earlier candidates) and one release
+browse (up to 3 pages of 100) per earlier candidate sharing an AcoustID with the same length.
 
 ## Compared to other plugins
 
@@ -280,11 +285,11 @@ Tags: Vorbis/FLAC/APE as above, ID3 `TXXX:<name>`, MP4 `----:com.apple.iTunes:<n
   | `I` | an ISRC of the track was assigned in an earlier year than its stored first release date; shows the ISRC year, the stored date and `https://musicbrainz.org/isrc/<ISRC>`. Checked for **every** track of the query, without any request (see below) |
 
   `C` (own version without an earlier one of the same kind), `E` (earlier only in the same year) and `D` (nothing
-  earlier – usually really first released there) are counted, not listed; the last line counts every class (`CANDIDATES-RESULT A=…, …, failed=…,
-  too_many_releases=…`). `failed` counts tracks whose check could not be completed because a MusicBrainz request
-  failed (nothing is concluded from half the evidence - run it again); `too_many_releases` counts tracks with more
-  than 300 releases, whose status check (`S`) is skipped and shown as `[S?]`. After the edit at MusicBrainz,
-  `beet firstreleasedate` picks up the new data.
+  earlier – usually really first released there) are counted, not listed; the last line counts every class
+  (`CANDIDATES-RESULT A=…, …, failed=…, too_many_releases=…`). `failed` counts tracks whose check could not be
+  completed because a MusicBrainz request failed (nothing is concluded from half the evidence - run it again);
+  `too_many_releases` counts tracks with more than 300 releases, whose status check (`S`) is skipped and shown as
+  `[S?]`. After the edit at MusicBrainz, `beet firstreleasedate` picks up the new data.
 
   **Class `I` - the ISRC year.** Characters 6-7 of an ISRC (`SE-AYD-74-15011`) are the year the code was assigned
   (`YY`; read as 19YY when above 30, else 20YY - a heuristic: ISRCs exist since 1986, older recordings got their
