@@ -150,10 +150,15 @@ point at the same earlier recording - and all of these hold:
   1990-05-01), only the year is adopted.
 * The conflict check uses its own MusicBrainz search: the recordings of the track's **first** artist whose title
   contains the base title as a phrase (`arid:"…" AND recording:"…"`, up to 3 pages of 100; recordings credited to the
-  other artists only take part when this search returns them, which can only add blocks). When MusicBrainz counts
-  more results than were read, the extra results could only add conflicts: a conflict found in what was read (or "no
-  earlier recording shares an AcoustID") is decided, an adoption is not. With more than 30 recordings of that title,
-  only "no earlier candidate shares an AcoustID" is decided. Anything undecided is never adopted.
+  other artists only take part when this search returns them, which can only add blocks). A title with punctuation
+  inside a word is also searched without it, removed and replaced by a space ("Don't Let Me Down" also as "Dont Let
+  Me Down" and "Don t Let Me Down" - MusicBrainz treats them as different titles, 404 against 2 recordings for The
+  Beatles); the remaining gap: a track that is itself spelled without the punctuation does not find punctuated
+  spellings. The search counts as complete only when MusicBrainz reports a valid count and exactly that many results
+  were read. When MusicBrainz counts more results than were read, the extra results could only add conflicts: a
+  conflict found in what was read (or "no earlier recording shares an AcoustID") is decided, an adoption is not. With
+  more than 30 recordings of that title, only "no earlier candidate shares an AcoustID" is decided. Anything
+  undecided is never adopted.
 
 An adopted date is stored like a remix source: `original_recording_first_release_date`, `mb_original_recordingid`,
 and the marker `original_recording_source = acoustid`; the tag `ORIGINAL_RECORDING_FIRSTRELEASEDATE` is written, so
