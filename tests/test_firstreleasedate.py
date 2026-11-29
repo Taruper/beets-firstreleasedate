@@ -208,9 +208,9 @@ class FakeAPI:
         self.calls.append(("recording", rid))
         return self.recordings.get(rid, {})
 
-    def search(self, entity, filters, limit=None):
+    def search(self, entity, filters, limit=None, offset=0):
         self.calls.append(("search", filters.get("recording")))
-        return self.searches.get(filters.get("recording"), [])
+        return self.searches.get(filters.get("recording"), [])[offset:offset + (limit or 25)]
 
     def _get_resource(self, resource, includes=None, **kwargs):
         self.calls.append((resource, kwargs.get("work") or kwargs.get("recording"), kwargs.get("offset")))
@@ -1521,7 +1521,7 @@ def test_failed_searches_are_cached_and_not_waited_for(monkeypatch):
     monkeypatch.setattr(fr.time, "sleep", lambda s: pytest.fail("extra waiting"))
 
     class SearchDown(FakeAPI):
-        def search(self, entity, filters, limit=None):
+        def search(self, entity, filters, limit=None, offset=0):
             self.calls.append(("search", filters.get("recording")))
             raise OSError("503")
 
@@ -1621,7 +1621,7 @@ def test_fill_keeps_an_adopted_date_when_the_search_fails(lib, heptones_file):
     item = heptones_file(**ADOPTED)
 
     class SearchDown(FakeAPI):
-        def search(self, entity, filters, limit=None):
+        def search(self, entity, filters, limit=None, offset=0):
             raise OSError("503")
 
     totals = plugin_with(SearchDown(), acoustid_mode="adopt").fill(lib, [], pretend=False)
@@ -1845,13 +1845,24 @@ def test_rerecording_outside_the_pool_is_conflicting_evidence(rerec):
     assert run({"T": ["fp"], "orig": ["fp", "orig-audio"], "rerec": ["other"]}) == ("1975", "acoustid")
 
 
-def test_related_recordings_are_capped():
+def related_over_cap_api():
     api = heptones_api()
     api.searches[YGB] += [search_rec(f"r{i}", "2030", f"{YGB} (take {i})", 154000, (HEPTONES,))
                           for i in range(fr.ACOUSTID_MAX_POOL)]
-    plugin = plugin_with(api, acoustid_mode="adopt", follow_versions="no")
-    with pytest.raises(fr.AdoptionUnknown):  # over the cap: unknown, never adopted
+    return api
+
+
+def test_related_recordings_are_capped():
+    # over the cap only the pool is compared: sharing an AcoustID is no decision (unknown, never adopted) ...
+    plugin = plugin_with(related_over_cap_api(), acoustid=acoustid_server(HEPTONES_ACOUSTIDS), acoustid_mode="adopt",
+                         follow_versions="no")
+    with pytest.raises(fr.AdoptionUnknown):
         plugin.original_fields(adopt_item())
+    assert len(plugin._acoustid._cache) == 2  # the track and the one pool recording, not the 30 others
+    # ... while "nothing in the pool shares an AcoustID" is a definite answer
+    plugin = plugin_with(related_over_cap_api(), acoustid=acoustid_server({HEPTONES_2025: [HEPTONES_FP]}),
+                         acoustid_mode="adopt", follow_versions="no")
+    assert plugin.original_fields(adopt_item()) == {}
 
 
 def missed_source_api(search_fails=False):
@@ -1861,10 +1872,10 @@ def missed_source_api(search_fails=False):
            "artist_credit": [{"artist": {"id": "a"}}]}
 
     class API(FakeAPI):
-        def search(self, entity, filters, limit=None):
+        def search(self, entity, filters, limit=None, offset=0):
             if search_fails:
                 raise OSError("503")
-            return super().search(entity, filters, limit)
+            return super().search(entity, filters, limit, offset)
 
     return API(searches={"Song": [search_rec("cand", "1985-02", "Song", 100, ("a",))]},
                releases={"cand": [release("lp", "Official", "1985-02")], "src": [release("lp0", "Official", "1990")]},
@@ -1980,7 +1991,6 @@ def test_a_merged_stored_source_is_followed():
 
 # third review
 
-
 def film_case(other=None, **links):
     """Reviewer's probe (gap.py): T (2000) shares an AcoustID with the 1990 album recording "Song" and with
     "Song (From the film X)" - no version words, other title notes, so outside the pool."""
@@ -2015,6 +2025,14 @@ def test_feat_rerecording_sharing_the_acoustid_is_conflicting_evidence():
     assert fr.adoption_related(item, [earlier_feat, search_rec("x", "1980", "Song", 1, ("other",))]) == [earlier_feat]
 
 
+def test_nothing_to_adopt_is_decided_before_the_cap():
+    api = heptones_api()
+    api.searches[YGB] = [search_rec(f"r{i}", "2030", f"{YGB} (take {i})", 154000, (HEPTONES,))
+                         for i in range(fr.ACOUSTID_MAX_POOL + 5)]  # many later takes, nothing earlier
+    plugin = plugin_with(api, acoustid_mode="adopt", follow_versions="no")  # no_acoustid: no request allowed
+    assert plugin.original_fields(adopt_item()) == {}
+
+
 def test_fill_keeps_an_original_of_unknown_origin_when_the_acoustid_step_cannot_decide(lib, heptones_file):
     item = heptones_file(**{fr.ORIG_DATE_FIELD: "1970"})  # e.g. read back from the file tag, no source id
     totals = plugin_with(heptones_api(), acoustid=acoustid_server({}, fail=OSError("down")),
@@ -2022,3 +2040,57 @@ def test_fill_keeps_an_original_of_unknown_origin_when_the_acoustid_step_cannot_
     stored = lib.get_item(item.id)
     assert totals["lookup_failed"] == 1 and totals["changed"] == 0
     assert stored[fr.ORIG_DATE_FIELD] == "1970" and file_tags(stored) == ("2025", "1970")
+
+
+def paged_api(count):
+    """A search with `count` results: the Heptones recordings first, then other songs of the artist."""
+    api = heptones_api()
+    api.searches[YGB] = api.searches[YGB] + [search_rec(f"o{i}", "1990", f"Other {i}", 1000, (HEPTONES,))
+                                             for i in range(count - len(api.searches[YGB]))]
+    return api
+
+
+@pytest.mark.parametrize("count, requests, complete", [(50, 1, True), (100, 2, True), (250, 3, True),
+                                                       (350, 3, False)])
+def test_adoption_search_is_paged_up_to_three_requests(count, requests, complete):
+    api = paged_api(count)
+    plugin = plugin_with(api)
+    assert len(plugin._search(adopt_item(), pages=fr.ADOPTION_SEARCH_PAGES)) == min(count, 300)
+    assert [c[0] for c in api.calls] == ["search"] * requests and plugin._search_complete(adopt_item()) is complete
+    plugin._search(adopt_item(), pages=fr.ADOPTION_SEARCH_PAGES)
+    assert len(api.calls) == requests  # cached
+
+
+def test_work_list_search_page_is_extended_for_the_adoption():
+    api = paged_api(250)
+    plugin = plugin_with(api)
+    assert len(plugin._search(adopt_item())) == 100 and not plugin._search_complete(adopt_item())
+    assert len(plugin._search(adopt_item(), pages=fr.ADOPTION_SEARCH_PAGES)) == 250 and len(api.calls) == 3
+
+
+@pytest.mark.parametrize("links, expected", [(HEPTONES_ACOUSTIDS, "unknown"), ({HEPTONES_2025: ["x"]}, {})],
+                         ids=["pool-shares", "nothing-shares"])
+def test_an_incomplete_search_never_adopts(links, expected):
+    plugin = plugin_with(paged_api(350), acoustid=acoustid_server(links), acoustid_mode="adopt", follow_versions="no")
+    if expected == "unknown":
+        with pytest.raises(fr.AdoptionUnknown):
+            plugin.original_fields(adopt_item())
+    else:
+        assert plugin.original_fields(adopt_item()) == expected
+
+
+def test_a_failed_later_search_page_leaves_the_search_incomplete():
+    api = paged_api(150)
+
+    class SecondPageDown(type(api)):
+        def search(self, entity, filters, limit=None, offset=0):
+            if offset:
+                raise OSError("503")
+            return super().search(entity, filters, limit, offset)
+
+    api.__class__ = SecondPageDown
+    plugin = plugin_with(api, acoustid=acoustid_server(HEPTONES_ACOUSTIDS), acoustid_mode="adopt",
+                         follow_versions="no")
+    with pytest.raises(fr.AdoptionUnknown):
+        plugin.original_fields(adopt_item())
+    assert not plugin._search_complete(adopt_item()) and len(plugin._search(adopt_item())) == 100
