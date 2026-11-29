@@ -1854,6 +1854,89 @@ def test_related_recordings_are_capped():
         plugin.original_fields(adopt_item())
 
 
+def missed_source_api(search_fails=False):
+    """Re-import of "oldrec" (adopted from "src", 1990): the search does not return "src" this time."""
+    song = {"title": "Song", "first_release_date": "2000"}
+    src = {"id": "src", "title": "Song", "first_release_date": "1990", "length": 100,
+           "artist_credit": [{"artist": {"id": "a"}}]}
+
+    class API(FakeAPI):
+        def search(self, entity, filters, limit=None):
+            if search_fails:
+                raise OSError("503")
+            return super().search(entity, filters, limit)
+
+    return API(searches={"Song": [search_rec("cand", "1985-02", "Song", 100, ("a",))]},
+               releases={"cand": [release("lp", "Official", "1985-02")], "src": [release("lp0", "Official", "1990")]},
+               recordings={"newrec": song, "oldrec": song, "src": src})
+
+
+@pytest.mark.parametrize("mode", ["import -L", "same path again"])
+def test_reimport_keeps_an_adopted_source_the_search_misses(lib, tmp_path, run_import, mode):
+    # review: on a path re-import `imported` could not see the stored source (beets copies it back later), the
+    # search missed it, and the adopted value was removed
+    _, folder = adopted_library_track(lib, tmp_path)
+    plugin_with(missed_source_api(), acoustid=acoustid_server({"oldrec": ["fp"], "src": ["fp"], "cand": ["x"]}),
+                acoustid_mode="adopt", follow_versions="no")
+    info = release_info("2000")
+    info.tracks[0].track_id = "oldrec"
+    new = run_import(info, query=[]) if mode == "import -L" else run_import(info, paths=[folder])
+    assert (new.get(fr.ORIG_DATE_FIELD), new.get(fr.ORIG_ID_FIELD), new.get(fr.ORIG_SOURCE_FIELD)) == (
+        "1990", "src", "acoustid")
+    assert file_tags(new) == ("2000", "1990")
+
+
+@pytest.mark.parametrize("down", ["acoustid", "search"])
+def test_fresh_import_of_a_tagged_file_keeps_a_value_of_unknown_origin(lib, tmp_path, run_import, down):
+    # review: a rebuilt library (the file keeps its tags, the database has no source) while AcoustID or the search
+    # is down - the original date of unknown origin was removed
+    item, folder = adopted_library_track(lib, tmp_path)
+    item.remove(delete=False)
+    assert not lib.items().get()
+    plugin_with(missed_source_api(search_fails=down == "search"),
+                acoustid=acoustid_server({}, fail=OSError("down")) if down == "acoustid" else no_acoustid,
+                acoustid_mode="adopt", follow_versions="no")
+    info = release_info("2000")
+    info.tracks[0].track_id = "oldrec"
+    new = run_import(info, paths=[folder])
+    assert new.get(fr.ORIG_DATE_FIELD) == "1990" and file_tags(new) == ("2000", "1990")
+
+
+def test_relationship_original_still_goes_when_the_acoustid_step_cannot_decide(lib, tmp_path, run_import):
+    _, folder = library_track(lib, tmp_path)  # original 1990 from "src" over a MusicBrainz relationship
+    plugin_with(missed_source_api(), acoustid=acoustid_server({}, fail=OSError("down")), acoustid_mode="adopt",
+                follow_versions="all")
+    info = release_info("2000")
+    info.tracks[0].track_id = "oldrec"
+    new = run_import(info, paths=[folder])  # MusicBrainz: no relationship any more
+    assert not any(new.get(f) for f in fr.ORIG_LINK_FIELDS) and file_tags(new) == ("2000", None)
+
+
+def test_fill_drops_an_adopted_value_when_no_longer_suspect_although_musicbrainz_is_down(lib, heptones_file,
+                                                                                         monkeypatch):
+    item = heptones_file(**ADOPTED)
+    regular = heptones_release()
+    regular.va, regular.albumtypes = False, ["album"]
+    fr.check_album(regular)  # a regular album now: 2025 is no doubtful date any more
+    monkeypatch.setattr(fr.metadata_plugins, "album_for_id", lambda *a: regular)
+    totals = plugin_with(FailingAPI(fail=["get_recording"]), acoustid_mode="adopt", follow_versions="all").fill(
+        lib, [], pretend=False)
+    stored = lib.get_item(item.id)
+    assert totals["lookup_failed"] == 1 and fr.SUSPECT_FIELD not in stored.keys()
+    assert not any(f in stored.keys() for f in ADOPTED)
+
+
+def test_import_drops_an_adopted_value_when_no_longer_suspect_although_musicbrainz_is_down(lib):
+    plugin = plugin_with(FailingAPI(fail=["get_recording"]), acoustid_mode="adopt", follow_versions="all")
+    item = BeetsItem(title=YGB, mb_trackid=HEPTONES_2025, mb_artistid=HEPTONES, length=154.0, comp=True,
+                     data_source="MusicBrainz", **{fr.DATE_FIELD: "2025", fr.SUSPECT_FIELD: 1, **ADOPTED})
+    lib.add(item)
+    task = Task([item], [TrackInfo(title=YGB, **{fr.DATE_FIELD: "2025"})])  # not suspect any more
+    plugin.imported(None, task)
+    plugin.reapply(None, task)
+    assert not any(item.get(f) for f in ADOPTED)
+
+
 def test_acoustid_entry_without_tracks_is_malformed():
     server = acoustid_server({}, answer={"status": "ok", "mbids": [{"mbid": "a"}]})
     assert fr.AcoustIDClient(ListLog(), get=server, interval=0).tracks(["a"]) is None

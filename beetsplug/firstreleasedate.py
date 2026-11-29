@@ -427,6 +427,19 @@ class AcoustIDClient:
         return found
 
 
+class Overlay:
+    """Read-only view of an item with some values replaced (`get` and `[]` only)."""
+
+    def __init__(self, item, values: dict):
+        self._item, self._values = item, values
+
+    def get(self, key, default=None):
+        return self._values[key] if key in self._values else self._item.get(key, default)
+
+    def __getitem__(self, key):
+        return self._values[key] if key in self._values else self._item[key]
+
+
 class YearType(types.Integer):
     """beets integer (0 = unknown, numeric queries) that formats an unknown year as empty text, not '0'."""
 
@@ -1257,7 +1270,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                     self._set(item, values)
                 kept = None
                 try:
-                    new = self.original_fields(item)
+                    new = self.original_fields(self._with_stored_source(session, item))
                     values.update({f: new.get(f) for f in ORIG_FIELDS})
                 except AdoptionUnknown:
                     # MusicBrainz answered "no relationship, not unlinked"; whether an adopted value stays is decided
@@ -1275,6 +1288,25 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         except Exception as exc:  # noqa: BLE001
             self._log.warning("firstreleasedate: original recordings skipped: {0}", exc)
         setattr(task, self.DECISIONS, decisions)
+
+    @staticmethod
+    def _with_stored_source(session, item):
+        """The item as `original_fields` should see it on a re-import: beets copies the old flexible fields back only
+        after this event (when the items are added), so the adoption source stored for the same recording in the
+        library row with this path is looked up here - otherwise a search that misses it would remove it."""
+        if item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE or not getattr(session, "lib", None) or not item.get("path"):
+            return item
+        try:
+            from beets.dbcore.query import PathQuery
+
+            rows = list(session.lib.items(query=PathQuery("path", item.path)))
+        except Exception:  # noqa: BLE001 – only a help for the decision, never a reason to fail
+            return item
+        old = next((row for row in rows if row.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE and row.get(ORIG_ID_FIELD)
+                    and row.get("mb_trackid") == item.get("mb_trackid")), None)
+        if old is None:
+            return item
+        return Overlay(item, {ORIG_ID_FIELD: old[ORIG_ID_FIELD], ORIG_SOURCE_FIELD: ACOUSTID_SOURCE})
 
     def reapply(self, session, task) -> None:
         """Import stage (after beets applied the match and added the items, before files are moved and written):
@@ -1301,11 +1333,14 @@ class FirstReleaseDatePlugin(BeetsPlugin):
     def _may_keep(item, kept: str, before: list) -> bool:
         """May a stored original stay although this import could not decide (`kept`: "lookup" = MusicBrainz down,
         "adoption" = the AcoustID step could not decide)? An adopted value only for the same recording it was
-        adopted for (a re-import onto another recording: removed, like mbsync); after "adoption" MusicBrainz has
-        answered "no relationship", so a relationship-based original goes."""
+        adopted for (a re-import onto another recording: removed, like mbsync) and only while the fresh data still marks
+        the track suspect; after "adoption" MusicBrainz has answered "no relationship", so a relationship-based
+        original (one with a source recording id) goes, a value of unknown origin (a tag read from the file, no id in
+        the database) stays as with "lookup"."""
         if item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE:
-            return not any((old.get("mb_trackid") or "") != (item.get("mb_trackid") or "") for old in before)
-        return kept == "lookup"
+            return bool(item.get(SUSPECT_FIELD)) and not any(
+                (old.get("mb_trackid") or "") != (item.get("mb_trackid") or "") for old in before)
+        return kept == "lookup" or not item.get(ORIG_ID_FIELD)
 
     def _left_musicbrainz(self, task) -> None:
         """An item re-matched from MusicBrainz to another data source (Discogs & co.): this plugin's MusicBrainz
@@ -1425,12 +1460,15 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         except AdoptionUnknown:
             # MusicBrainz answered "no relationship": only a value adopted via AcoustID is kept
             totals["lookup_failed"] = totals.get("lookup_failed", 0) + 1
-            adopted = item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE
+            adopted = item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE and new.get(SUSPECT_FIELD)
             new = {**new, **{f: item.get(f) if adopted and f in ORIG_LINK_FIELDS else None for f in ORIG_FIELDS}}
         except LookupFailed:
-            # MusicBrainz not reachable: keep the stored original fields unchanged instead of removing them
+            # MusicBrainz not reachable: keep the stored original fields unchanged instead of removing them - an
+            # adopted value only while the fresh data still marks the track suspect (it rests on that)
             totals["lookup_failed"] = totals.get("lookup_failed", 0) + 1
             new = {**new, **{field: item.get(field) for field in ORIG_FIELDS if item.get(field)}}
+            if new.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE and not new.get(SUSPECT_FIELD):
+                new.update(dict.fromkeys(ORIG_LINK_FIELDS))
         drop_invalid_original(new)
         if not new.get(DATE_FIELD):
             totals["no_date"] += 1
