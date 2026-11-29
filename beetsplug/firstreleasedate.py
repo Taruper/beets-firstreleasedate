@@ -857,16 +857,18 @@ def full_title_key(title: str) -> str:
 
 
 def adoption_related(item, results) -> list[dict]:
-    """Every search result credited to exactly the track's artists with the same base title (`title_key`) - whatever
-    its year, title notes or disambiguation. All of them are compared by AcoustID: one that shares an AcoustID with the
-    track but is another version (a re-recording, a remaster, a live take) is conflicting evidence."""
+    """Every search result credited to at least one of the track's artists with the same base title (`title_key`) -
+    whatever its year, title notes, disambiguation or further artists ("feat. X"). All of them are compared by
+    AcoustID: one that shares an AcoustID with the track but is another version (a re-recording, a remaster, a live
+    take) or may be earlier is conflicting evidence. Only recordings credited to exactly the track's artists can be
+    adopted from (`adoption_pool`)."""
     artists = artist_ids(item)
     key = title_key(item.get("title") or "")
     if not artists or not key:
         return []
     found, seen = [], {item.get("mb_trackid")}
     for rec in results or []:
-        if rec.get("id") and rec["id"] not in seen and credited_ids(rec) == artists \
+        if rec.get("id") and rec["id"] not in seen and credited_ids(rec) & artists \
                 and title_key(rec.get("title") or "") == key:
             seen.add(rec["id"])
             found.append(rec)
@@ -923,7 +925,8 @@ def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, offi
     * both lengths known and within ±5 s (a trimmed re-release stays class F: list only);
     * its date comes from an Official release (`official(id, date)` → True/False/None; None = cannot be told);
     * all qualifying recordings agree on the year (when their full dates differ only the year is adopted), and no
-      recording sharing the AcoustID that does not qualify (bootleg-only, other length) may be earlier.
+      recording sharing the AcoustID that does not qualify (bootleg-only, other length, other title notes such as
+      "(From the film X)", other artists) may be earlier.
     `acoustids`: {recording id: AcoustID track ids} for the track and the pool."""
     own_ids = acoustids.get(item.get("mb_trackid")) or frozenset()
     if not own_ids:
@@ -956,9 +959,12 @@ def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, offi
         return NO, None, "the recordings disagree on the year"
     best = min(qualifying, key=lambda r: _sort_key(parse_date(r["first_release_date"])))
     best_date = parse_date(best["first_release_date"])
-    for rec in others:
-        date = parse_date(rec["first_release_date"])
-        if date != best_date and earlier_or_same(date, best_date):  # may be earlier: partial dates count
+    qualifying_ids = {rec["id"] for rec in qualifying}
+    for rec in [*others, *others_sharing]:  # pool recordings that do not qualify, and all other related ones
+        if rec.get("id") in qualifying_ids:
+            continue
+        date = parse_date(rec.get("first_release_date"))
+        if date and date != best_date and earlier_or_same(date, best_date):  # may be earlier: partial dates count
             return NO, None, f"{rec['id']} shares the AcoustID, may be earlier and does not qualify"
     dates = {format_date(parse_date(r["first_release_date"])) for r in qualifying}
     return ADOPT, best["id"], dates.pop() if len(dates) == 1 else str(best_date[0])
@@ -1458,10 +1464,15 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         try:
             new = {**new, **self.original_fields(probe)}
         except AdoptionUnknown:
-            # MusicBrainz answered "no relationship": only a value adopted via AcoustID is kept
+            # MusicBrainz answered "no relationship": a value adopted via AcoustID is kept (while the track is still
+            # suspect), and so is an original of unknown origin (no source recording id, e.g. read from the file);
+            # a relationship-based original follows MusicBrainz' answer - the same rule as on import (_may_keep)
             totals["lookup_failed"] = totals.get("lookup_failed", 0) + 1
-            adopted = item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE and new.get(SUSPECT_FIELD)
-            new = {**new, **{f: item.get(f) if adopted and f in ORIG_LINK_FIELDS else None for f in ORIG_FIELDS}}
+            if item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE:
+                keep = bool(new.get(SUSPECT_FIELD))
+            else:
+                keep = not item.get(ORIG_ID_FIELD)
+            new = {**new, **{f: item.get(f) if keep and f in ORIG_LINK_FIELDS else None for f in ORIG_FIELDS}}
         except LookupFailed:
             # MusicBrainz not reachable: keep the stored original fields unchanged instead of removing them - an
             # adopted value only while the fresh data still marks the track suspect (it rests on that)

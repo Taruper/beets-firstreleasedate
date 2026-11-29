@@ -1976,3 +1976,49 @@ def test_a_merged_stored_source_is_followed():
     links = {HEPTONES_2025: [HEPTONES_FP], "merge-target": [HEPTONES_FP]}
     plugin = plugin_with(api, acoustid=acoustid_server(links), acoustid_mode="adopt", follow_versions="no")
     assert plugin.original_fields(adopt_item(**ADOPTED)) == {**ADOPTED, fr.ORIG_ID_FIELD: "merge-target"}
+
+
+# third review
+
+
+def film_case(other=None, **links):
+    """Reviewer's probe (gap.py): T (2000) shares an AcoustID with the 1990 album recording "Song" and with
+    "Song (From the film X)" - no version words, other title notes, so outside the pool."""
+    item = adopt_item(mb_trackid="own", title="Song", mb_artistid="artist-1", length=200.0,
+                      **{fr.DATE_FIELD: "2000"})
+    cred = ("artist-1",)
+    results = [search_rec("album", "1990-05-01", "Song", 200000, cred),
+               other or search_rec("film", "1985", "Song (From the film X)", 200000, cred)]
+    related = fr.adoption_related(item, results)
+    pool = fr.adoption_pool(item, related)
+    return fr.adoption_choice(item, {"id": "own", "title": "Song"}, pool, acoustids(own=["t1"], **links),
+                              always(True), related)
+
+
+def test_an_earlier_related_recording_sharing_the_acoustid_is_conflicting_evidence():
+    assert film_case(album=["t1"], film=["t1"])[0] == "no"  # the film recording (1985) may be the first release
+    assert film_case(album=["t1"], film=["other"]) == ("adopt", "album", "1990-05-01")
+    later = search_rec("film", "1995", "Song (From the film X)", 200000, ("artist-1",))
+    assert film_case(later, album=["t1"], film=["t1"]) == ("adopt", "album", "1990-05-01")  # later: no matter
+    undated = search_rec("film", None, "Song (From the film X)", 200000, ("artist-1",))
+    assert film_case(undated, album=["t1"], film=["t1"]) == ("adopt", "album", "1990-05-01")  # no date to compare
+
+
+def test_feat_rerecording_sharing_the_acoustid_is_conflicting_evidence():
+    feat = search_rec("feat", "2010", "Song (re-recording)", 200000, ("artist-1", "guest"))
+    assert film_case(feat, album=["t1"], feat=["t1"])[0] == "no"  # other artists, other version words
+    earlier_feat = search_rec("feat", "1980", "Song", 200000, ("artist-1", "guest"))
+    assert film_case(earlier_feat, album=["t1"], feat=["t1"])[0] == "no"  # same audio, earlier, other credit
+    assert film_case(earlier_feat, album=["t1"], feat=["x"]) == ("adopt", "album", "1990-05-01")
+    item = adopt_item(mb_trackid="own", title="Song", mb_artistid="artist-1")
+    assert fr.adoption_pool(item, [earlier_feat]) == []  # never adopted from: not exactly the same artists
+    assert fr.adoption_related(item, [earlier_feat, search_rec("x", "1980", "Song", 1, ("other",))]) == [earlier_feat]
+
+
+def test_fill_keeps_an_original_of_unknown_origin_when_the_acoustid_step_cannot_decide(lib, heptones_file):
+    item = heptones_file(**{fr.ORIG_DATE_FIELD: "1970"})  # e.g. read back from the file tag, no source id
+    totals = plugin_with(heptones_api(), acoustid=acoustid_server({}, fail=OSError("down")),
+                         acoustid_mode="adopt").fill(lib, [], pretend=False)
+    stored = lib.get_item(item.id)
+    assert totals["lookup_failed"] == 1 and totals["changed"] == 0
+    assert stored[fr.ORIG_DATE_FIELD] == "1970" and file_tags(stored) == ("2025", "1970")
