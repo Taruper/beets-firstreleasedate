@@ -348,8 +348,12 @@ ACOUSTID_TIMEOUT = 10.0
 ACOUSTID_BATCH = 10  # recording ids per request
 ACOUSTID_MAX_FAILURES = 3  # failed requests after which AcoustID is not asked again in this run
 ACOUSTID_MAX_CANDIDATES = 10  # --candidates: earlier recordings compared per track (evidence only)
-ACOUSTID_MAX_POOL = 30  # adoption: more recordings of the same artists and base title than this -> no decision
-ADOPTION_SEARCH_PAGES = 3  # adoption: read at most 3 x 100 search results; more -> the conflict check is incomplete
+# adoption: more related recordings (same base title, at least one of the track's artists) than this -> only the
+# earlier candidates are compared by AcoustID, and only "none of them shares an AcoustID" is decided
+ACOUSTID_MAX_POOL = 30
+# adoption: its own phrase search (arid AND recording) reads at most 3 x 100 results; when MusicBrainz counts more,
+# the conflict check is incomplete
+ADOPTION_SEARCH_PAGES = 3
 ACOUSTID_MODES = ("off", "list", "adopt")
 
 
@@ -857,6 +861,18 @@ def full_title_key(title: str) -> str:
     return NON_WORD_RE.sub("", (title or "").casefold())
 
 
+def lucene_phrase(value: str) -> str:
+    """A quoted Lucene phrase: inside quotes only the quote and the backslash are special (checked live: titles with
+    apostrophes, "&", "/", brackets and other Lucene specials parse and match)."""
+    return '"' + re.sub(r'(["\\])', r"\\\1", value or "") + '"'
+
+
+def adoption_query(artist_id: str, title: str) -> str:
+    """MusicBrainz search for the recordings of one artist with this title as a phrase - both terms required (beets'
+    own `search` joins its terms with OR: a million results for a common title)."""
+    return f"arid:{lucene_phrase(artist_id)} AND recording:{lucene_phrase(title)}"
+
+
 def adoption_related(item, results) -> list[dict]:
     """Every search result credited to at least one of the track's artists with the same base title (`title_key`) -
     whatever its year, title notes, disambiguation or further artists ("feat. X"). All of them are compared by
@@ -1018,6 +1034,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         self._release_lists: dict[tuple[str, int], list[dict] | None] = {}
         self._searches: dict[tuple[str, str], list[dict] | None] = {}  # None: the search failed in this run
         self._credited: dict[str, dict] = {}
+        self._adoption_searches: dict[tuple[str, str], tuple[list[dict], bool] | None] = {}
         self._acoustid: AcoustIDClient | None = None
         self._mode_warned = False
         # beets' re-import (`import -L`, same path again) copies the old flexible fields back after the new match
@@ -1195,8 +1212,8 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         `adoption_choice`; else {}. MusicBrainz' own date field stays untouched.
 
         Costs (adopt only, suspect tracks only): the track's recording lookup (cached from follow_versions), one to
-        ADOPTION_SEARCH_PAGES search requests (100 results each), a lookup of a stored source the search did not
-        return, AcoustID requests for every
+        ADOPTION_SEARCH_PAGES phrase-search requests (`adoption_query`, 100 results each; usually one), a lookup of a
+        stored source the search did not return, AcoustID requests for every
         recording of the same artists and base title (10 ids each, at most ACOUSTID_MAX_POOL recordings), one release
         browse (up to 3 pages) per earlier candidate sharing an AcoustID with the same length. Raises
         AdoptionUnknown (or LookupFailed) when an answer is unknown - an unreachable server never removes an adopted
@@ -1210,8 +1227,8 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         own_rec = self._lookup(item.get("mb_trackid"), strict=True)
         if own_is_version(item, own_rec):
             return {}
-        results = list(self._search(item, strict=True, pages=ADOPTION_SEARCH_PAGES) or [])
-        complete = self._search_complete(item)
+        results, complete = self._adoption_search(item)
+        results = list(results)
         stored = item.get(ORIG_ID_FIELD) if item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE else None
         if stored and stored not in {rec.get("id") for rec in results}:
             source = self._credited_recording(stored)  # never drop a value only because a search missed it
@@ -1572,39 +1589,56 @@ class FirstReleaseDatePlugin(BeetsPlugin):
     def _search_key(item) -> tuple[str, str]:
         return (item.get("mb_artistid") or "").split(";")[0].strip(), base_title(item.get("title") or "")
 
-    def _search(self, item, strict: bool = False, pages: int = 1):
-        """Recordings of the track's (first) artist with its base title (MusicBrainz search, 100 results per
-        request, at most `pages` requests), cached for the run. A failed first request gives None (or raises
-        LookupFailed with strict=True) and is not repeated in this run; a failed later page leaves the results
-        incomplete (`_search_complete`)."""
+    def _search(self, item, strict: bool = False):
+        """Work list: recordings of the track's (first) artist or with its base title (beets' search, terms joined
+        with OR, 100 results ranked by score), cached for the run. A failed search gives None, or raises
+        LookupFailed with strict=True."""
         key = self._search_key(item)
-        entry = self._searches.get(key)
-        if key not in self._searches or (entry and not entry["done"] and entry["pages"] < pages):
-            entry = entry or {"results": [], "pages": 0, "done": False}
-            while entry["pages"] < pages and not entry["done"]:
-                try:  # beets' client already retries and keeps the rate limit: no extra waiting here
-                    batch = self._mb().search("recording", {"arid": key[0], "recording": key[1]}, limit=100,
-                                              offset=len(entry["results"]))
-                except Exception as exc:  # noqa: BLE001 – one failed search must not end the list
-                    self._log.warning("firstreleasedate: search for {0} failed: {1}",
-                                      f"{item.get('artist') or ''} - {item.get('title') or ''}", exc)
-                    # not asked again in this run (an overloaded server must not stall an import)
-                    entry = None if not entry["pages"] else {**entry, "done": True, "failed": True}
-                    break
-                entry["results"] = entry["results"] + list(batch or [])
-                entry["pages"] += 1
-                entry["done"] = len(batch or []) < 100  # a short page is the last one
-            self._searches[key] = entry
-        if self._searches[key] is None:
-            if strict:
-                raise LookupFailed(key[1])
-            return None
-        return self._searches[key]["results"]
+        if key not in self._searches:
+            try:  # beets' client already retries and keeps the rate limit: no extra waiting here
+                self._searches[key] = self._mb().search("recording", {"arid": key[0], "recording": key[1]},
+                                                        limit=100)
+            except Exception as exc:  # noqa: BLE001 – one failed search must not end the list
+                self._log.warning("firstreleasedate: search for {0} failed: {1}",
+                                  f"{item.get('artist') or ''} - {item.get('title') or ''}", exc)
+                self._searches[key] = None  # not asked again in this run (an overloaded server must not stall)
+        if self._searches[key] is None and strict:
+            raise LookupFailed(key[1])
+        return self._searches[key]
 
-    def _search_complete(self, item) -> bool:
-        """Did the cached search read every result (no full last page, no failed page)?"""
-        entry = self._searches.get(self._search_key(item))
-        return bool(entry and entry["done"] and not entry.get("failed"))
+    def _adoption_search(self, item) -> tuple[list[dict], bool]:
+        """Adoption: (recordings of the track's first artist whose title contains its base title as a phrase,
+        complete?) - `adoption_query`, 100 per request, at most ADOPTION_SEARCH_PAGES requests, complete when as
+        many results were read as MusicBrainz counts. Only the first artist id is searched: recordings credited to
+        the other artists reach the conflict check only through this search, which can only add blocks. Cached for
+        the run; a failed first request raises LookupFailed (and is not repeated in this run), a failed later one
+        leaves the results incomplete."""
+        key = self._search_key(item)
+        if key in self._adoption_searches:
+            if self._adoption_searches[key] is None:
+                raise LookupFailed(key[1])
+            return self._adoption_searches[key]
+        results: list[dict] = []
+        complete = False
+        try:  # beets' client already retries and keeps the rate limit
+            for _ in range(ADOPTION_SEARCH_PAGES):
+                page = self._mb()._get_resource("recording", query=adoption_query(*key), limit=100,
+                                                offset=len(results))
+                batch = page.get("recordings") or []
+                results += batch
+                count = int(page.get("count") or 0)
+                if len(results) >= count or not batch:  # no extra request when the count is a multiple of 100
+                    complete = len(results) >= count
+                    break
+        except Exception as exc:  # noqa: BLE001
+            self._log.warning("firstreleasedate: search for {0} failed: {1}",
+                              f"{item.get('artist') or ''} - {item.get('title') or ''}", exc)
+            if not results:
+                self._adoption_searches[key] = None
+                raise LookupFailed(key[1]) from exc
+            complete = False
+        self._adoption_searches[key] = (results, complete)
+        return results, complete
 
     def _isrc_hits(self, recording_id: str) -> tuple[dict, list[dict]]:
         """(recording with ISRCs, other recordings sharing one of its ISRCs). Raises LookupFailed when a request

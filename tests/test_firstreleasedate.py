@@ -4,6 +4,7 @@ Run: `pip install -e .[dev]`, then `python -m pytest` (no network, no music libr
 `tests/conftest.py` sets an empty temporary BEETSDIR).
 """
 
+import re
 import wave
 
 import pytest
@@ -199,10 +200,12 @@ def test_evidence_classes_are_honest():
 class FakeAPI:
     """Stand-in for beets' MusicBrainz client: counts requests, returns prepared answers, never uses the network."""
 
-    def __init__(self, recordings=None, works=None, releases=None, searches=None):
+    def __init__(self, recordings=None, works=None, releases=None, searches=None, counts=None, search_fails=False):
         self.recordings, self.works = recordings or {}, works or {}
         self.releases, self.searches = releases or {}, searches or {}
-        self.calls = []
+        self.counts = counts or {}  # adoption phrase search: the `count` MusicBrainz reports (default: all results)
+        self.search_fails = search_fails  # every search request fails (503)
+        self.calls, self.queries = [], []
 
     def get_recording(self, rid, includes=None):
         self.calls.append(("recording", rid))
@@ -210,11 +213,22 @@ class FakeAPI:
 
     def search(self, entity, filters, limit=None, offset=0):
         self.calls.append(("search", filters.get("recording")))
+        if self.search_fails:
+            raise OSError("503")
         return self.searches.get(filters.get("recording"), [])[offset:offset + (limit or 25)]
 
     def _get_resource(self, resource, includes=None, **kwargs):
-        self.calls.append((resource, kwargs.get("work") or kwargs.get("recording"), kwargs.get("offset")))
         offset, limit = kwargs.get("offset", 0), kwargs.get("limit", 25)
+        if kwargs.get("query"):  # the adoption's phrase search: answers like MusicBrainz, with `count`
+            quoted = re.search(r'recording:"((?:[^"\\]|\\.)*)"', kwargs["query"]).group(1)
+            title = re.sub(r"\\(.)", r"\1", quoted)
+            self.calls.append(("phrase-search", title, offset))
+            self.queries.append(kwargs["query"])
+            if self.search_fails:
+                raise OSError("503")
+            data = self.searches.get(title, [])
+            return {"count": self.counts.get(title, len(data)), "recordings": data[offset:offset + limit]}
+        self.calls.append((resource, kwargs.get("work") or kwargs.get("recording"), kwargs.get("offset")))
         if resource == "recording":
             data = self.works.get(kwargs["work"], [])
             return {"recording_count": len(data), "recordings": data[offset:offset + limit]}
@@ -236,7 +250,7 @@ def plugin_with(api=None, acoustid=None, **config):
     for replaced in ("_lookup", "wants_versions", "_mb"):  # replaced by an earlier test
         plugin.__dict__.pop(replaced, None)
     plugin._api = api or FakeAPI()
-    plugin._searches, plugin._credited = {}, {}
+    plugin._searches, plugin._credited, plugin._adoption_searches = {}, {}, {}
     plugin._acoustid = fr.AcoustIDClient(plugin._log, get=acoustid or no_acoustid, interval=0)
     return plugin
 
@@ -1620,11 +1634,7 @@ def test_fill_keeps_an_adopted_date_when_acoustid_is_down(lib, heptones_file, se
 def test_fill_keeps_an_adopted_date_when_the_search_fails(lib, heptones_file):
     item = heptones_file(**ADOPTED)
 
-    class SearchDown(FakeAPI):
-        def search(self, entity, filters, limit=None, offset=0):
-            raise OSError("503")
-
-    totals = plugin_with(SearchDown(), acoustid_mode="adopt").fill(lib, [], pretend=False)
+    totals = plugin_with(FakeAPI(search_fails=True), acoustid_mode="adopt").fill(lib, [], pretend=False)
     assert totals["lookup_failed"] == 1 and lib.get_item(item.id)[fr.ORIG_SOURCE_FIELD] == "acoustid"
 
 
@@ -1871,15 +1881,10 @@ def missed_source_api(search_fails=False):
     src = {"id": "src", "title": "Song", "first_release_date": "1990", "length": 100,
            "artist_credit": [{"artist": {"id": "a"}}]}
 
-    class API(FakeAPI):
-        def search(self, entity, filters, limit=None, offset=0):
-            if search_fails:
-                raise OSError("503")
-            return super().search(entity, filters, limit, offset)
-
-    return API(searches={"Song": [search_rec("cand", "1985-02", "Song", 100, ("a",))]},
-               releases={"cand": [release("lp", "Official", "1985-02")], "src": [release("lp0", "Official", "1990")]},
-               recordings={"newrec": song, "oldrec": song, "src": src})
+    return FakeAPI(searches={"Song": [search_rec("cand", "1985-02", "Song", 100, ("a",))]},
+                   releases={"cand": [release("lp", "Official", "1985-02")],
+                             "src": [release("lp0", "Official", "1990")]},
+                   recordings={"newrec": song, "oldrec": song, "src": src}, search_fails=search_fails)
 
 
 @pytest.mark.parametrize("mode", ["import -L", "same path again"])
@@ -2042,55 +2047,67 @@ def test_fill_keeps_an_original_of_unknown_origin_when_the_acoustid_step_cannot_
     assert stored[fr.ORIG_DATE_FIELD] == "1970" and file_tags(stored) == ("2025", "1970")
 
 
-def paged_api(count):
-    """A search with `count` results: the Heptones recordings first, then other songs of the artist."""
+# final review: the adoption's own phrase search, same-year partial dates, incomplete searches
+
+def test_adoption_uses_its_own_phrase_query_and_the_work_list_search_is_unchanged():
     api = heptones_api()
-    api.searches[YGB] = api.searches[YGB] + [search_rec(f"o{i}", "1990", f"Other {i}", 1000, (HEPTONES,))
-                                             for i in range(count - len(api.searches[YGB]))]
+    plugin = adopting(api, follow_versions="no")
+    assert plugin.original_fields(adopt_item()) == ADOPTED
+    assert api.queries == [f'arid:"{HEPTONES}" AND recording:"{YGB}"']
+    assert ("phrase-search", YGB, 0) in api.calls and not [c for c in api.calls if c[0] == "search"]
+    assert [r["id"] for r in plugin._search(adopt_item())] == [HEPTONES_2025, HEPTONES_1995, HEPTONES_NODATE]
+    assert api.calls[-1] == ("search", YGB)  # the work list keeps beets' search and its own cache
+
+
+def test_lucene_phrase_escapes_quotes_and_backslashes_only():
+    title = 'Say "Hi" \\ AC/DC & (x) [y] {z} ~ ^ * ? : ! + - || &&'
+    assert fr.lucene_phrase(title) == '"Say \\"Hi\\" \\\\ AC/DC & (x) [y] {z} ~ ^ * ? : ! + - || &&"'
+    plain = 'Say "Hi" \\ AC/DC & ~ ^ * ? : ! + || &&'  # what base_title leaves of such a title is searched
+    api = FakeAPI(searches={plain: [search_rec("r", "1990", plain, 1, ("a",))]})
+    plugin = plugin_with(api)
+    assert plugin._adoption_search(Item(title=plain, mb_artistid="a"))[0][0]["id"] == "r"  # the phrase round-trips
+    assert api.queries == ['arid:"a" AND recording:"Say \\"Hi\\" \\\\ AC/DC & ~ ^ * ? : ! + || &&"']
+
+
+def phrase_api(count, read=None):
+    """A phrase search for which MusicBrainz counts `count` recordings and returns `read` of them (default: all)."""
+    api = heptones_api()
+    api.searches[YGB] = api.searches[YGB] + [search_rec(f"o{i}", "1990", f"{YGB} {i}", 1000, ("someone",))
+                                             for i in range(min(count, read or count) - len(api.searches[YGB]))]
+    api.counts[YGB] = count
     return api
 
 
-@pytest.mark.parametrize("count, requests, complete", [(50, 1, True), (100, 2, True), (250, 3, True),
-                                                       (350, 3, False)])
-def test_adoption_search_is_paged_up_to_three_requests(count, requests, complete):
-    api = paged_api(count)
+@pytest.mark.parametrize("count, read, requests, complete", [
+    (3, None, 1, True), (100, None, 1, True), (205, None, 3, True), (350, None, 3, False),
+    (150, 50, 2, False),  # MusicBrainz counts more than it delivers (an empty page): incomplete
+])
+def test_adoption_search_completeness_comes_from_the_count(count, read, requests, complete):
+    # live 2026-11-29: Heptones "Young, Gifted and Black" count=3, Queen "Bohemian Rhapsody" count=205
+    api = phrase_api(count, read)
     plugin = plugin_with(api)
-    assert len(plugin._search(adopt_item(), pages=fr.ADOPTION_SEARCH_PAGES)) == min(count, 300)
-    assert [c[0] for c in api.calls] == ["search"] * requests and plugin._search_complete(adopt_item()) is complete
-    plugin._search(adopt_item(), pages=fr.ADOPTION_SEARCH_PAGES)
+    results, done = plugin._adoption_search(adopt_item())
+    assert len(results) == min(count, read or count, 300) and done is complete
+    assert len(api.calls) == requests and api.calls[0][2] == 0  # no extra request for exactly 100
+    plugin._adoption_search(adopt_item())
     assert len(api.calls) == requests  # cached
 
 
-def test_work_list_search_page_is_extended_for_the_adoption():
-    api = paged_api(250)
-    plugin = plugin_with(api)
-    assert len(plugin._search(adopt_item())) == 100 and not plugin._search_complete(adopt_item())
-    assert len(plugin._search(adopt_item(), pages=fr.ADOPTION_SEARCH_PAGES)) == 250 and len(api.calls) == 3
+def test_adoption_search_failures():
+    api = phrase_api(150)
 
-
-@pytest.mark.parametrize("links, expected", [(HEPTONES_ACOUSTIDS, "unknown"), ({HEPTONES_2025: ["x"]}, {})],
-                         ids=["pool-shares", "nothing-shares"])
-def test_an_incomplete_search_never_adopts(links, expected):
-    plugin = plugin_with(paged_api(350), acoustid=acoustid_server(links), acoustid_mode="adopt", follow_versions="no")
-    if expected == "unknown":
-        with pytest.raises(fr.AdoptionUnknown):
-            plugin.original_fields(adopt_item())
-    else:
-        assert plugin.original_fields(adopt_item()) == expected
-
-
-def test_a_failed_later_search_page_leaves_the_search_incomplete():
-    api = paged_api(150)
-
-    class SecondPageDown(type(api)):
-        def search(self, entity, filters, limit=None, offset=0):
-            if offset:
+    class SecondPageDown(FakeAPI):
+        def _get_resource(self, resource, includes=None, **kwargs):
+            if kwargs.get("offset"):
                 raise OSError("503")
-            return super().search(entity, filters, limit, offset)
+            return super()._get_resource(resource, includes, **kwargs)
 
     api.__class__ = SecondPageDown
-    plugin = plugin_with(api, acoustid=acoustid_server(HEPTONES_ACOUSTIDS), acoustid_mode="adopt",
-                         follow_versions="no")
-    with pytest.raises(fr.AdoptionUnknown):
-        plugin.original_fields(adopt_item())
-    assert not plugin._search_complete(adopt_item()) and len(plugin._search(adopt_item())) == 100
+    results, complete = plugin_with(api)._adoption_search(adopt_item())
+    assert len(results) == 100 and not complete  # a failed later page: incomplete
+    down = FakeAPI(search_fails=True)
+    plugin = plugin_with(down)
+    for _ in range(2):
+        with pytest.raises(fr.LookupFailed):
+            plugin._adoption_search(adopt_item())
+    assert len(down.calls) == 1  # a failed first page is not repeated in this run
