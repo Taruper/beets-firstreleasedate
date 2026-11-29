@@ -941,9 +941,9 @@ def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, offi
     and for the recording adopted from:
     * both lengths known and within ±5 s (a trimmed re-release stays class F: list only);
     * its date comes from an Official release (`official(id, date)` → True/False/None; None = cannot be told);
-    * all qualifying recordings agree on the year (when their full dates differ only the year is adopted), and no
-      recording sharing the AcoustID that does not qualify (bootleg-only, other length, other title notes such as
-      "(From the film X)", other artists) may be earlier.
+    * all qualifying recordings agree on the year, and no recording sharing the AcoustID that does not qualify
+      (bootleg-only, other length, other title notes such as "(From the film X)", other artists) is from an earlier
+      year. When dates within that year differ or may be earlier ("1990" vs 1990-05-01), only the year is adopted.
     `acoustids`: {recording id: AcoustID track ids} for the track and the pool."""
     own_ids = acoustids.get(item.get("mb_trackid")) or frozenset()
     if not own_ids:
@@ -977,14 +977,18 @@ def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, offi
     best = min(qualifying, key=lambda r: _sort_key(parse_date(r["first_release_date"])))
     best_date = parse_date(best["first_release_date"])
     qualifying_ids = {rec["id"] for rec in qualifying}
+    year_only = False
     for rec in [*others, *others_sharing]:  # pool recordings that do not qualify, and all other related ones
         if rec.get("id") in qualifying_ids:
             continue
         date = parse_date(rec.get("first_release_date"))
-        if date and date != best_date and earlier_or_same(date, best_date):  # may be earlier: partial dates count
-            return NO, None, f"{rec['id']} shares the AcoustID, may be earlier and does not qualify"
+        if not date or date == best_date or not earlier_or_same(date, best_date):
+            continue
+        if date[0] < best_date[0]:
+            return NO, None, f"conflict: {rec['id']} shares the AcoustID, is earlier and does not qualify"
+        year_only = True  # the same year, maybe earlier in it ("1990" vs 1990-05-01): only the year is certain
     dates = {format_date(parse_date(r["first_release_date"])) for r in qualifying}
-    return ADOPT, best["id"], dates.pop() if len(dates) == 1 else str(best_date[0])
+    return ADOPT, best["id"], dates.pop() if len(dates) == 1 and not year_only else str(best_date[0])
 
 
 def own_is_version(item, own_rec: dict) -> bool:

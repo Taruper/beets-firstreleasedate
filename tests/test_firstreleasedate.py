@@ -1365,15 +1365,19 @@ def test_disagreeing_candidates_are_only_listed():
     assert own_and(a, b, a=["t"], b=["t"]) == ("adopt", "b", "2011")
 
 
-@pytest.mark.parametrize("date, verdict", [("1994", "no"), ("1995", "no"), ("1995-12-31", "adopt"), ("2000", "adopt")])
-def test_an_earlier_bootleg_sharing_the_acoustid_is_conflicting_evidence(date, verdict):
+@pytest.mark.parametrize("date, verdict, adopted", [
+    ("1994", "no", None),  # an earlier year: conflicting evidence
+    ("1995", "adopt", "1995"),  # the same year, maybe earlier in it: only the year is certain
+    ("1995-12-31", "adopt", "1995-06-01"), ("2000", "adopt", "1995-06-01"),  # later: no matter
+])
+def test_an_earlier_bootleg_sharing_the_acoustid_is_conflicting_evidence(date, verdict, adopted):
     official = search_rec("lp", "1995-06-01", "Song", 200000, ("artist",))
     bootleg = search_rec("boot", date, "Song", 200000, ("artist",))
     status = {"lp": True, "boot": False}
     item = adopt_item(mb_trackid="own", title="Song", length=200.0)
     choice = fr.adoption_choice(item, {}, [official, bootleg], acoustids(own=["t"], lp=["t"], boot=["t"]),
                                 lambda rid, d: status[rid])
-    assert choice[0] == verdict  # "1995" may be earlier than 1995-06-01: conflicting too
+    assert choice[0] == verdict and (choice[2] if verdict == "adopt" else None) == adopted
 
 
 def test_an_earlier_recording_of_another_length_sharing_the_acoustid_is_conflicting_evidence():
@@ -2111,3 +2115,22 @@ def test_adoption_search_failures():
         with pytest.raises(fr.LookupFailed):
             plugin._adoption_search(adopt_item())
     assert len(down.calls) == 1  # a failed first page is not repeated in this run
+
+
+@pytest.mark.parametrize("film_date, expected", [
+    ("1990", ("adopt", "album", "1990")),  # the same year, maybe earlier: the year only
+    ("1990-05", ("adopt", "album", "1990")),
+    ("1990-03-01", ("adopt", "album", "1990")),
+    ("1989", "no"),  # an earlier year: conflicting evidence
+    ("1990-05-01", ("adopt", "album", "1990-05-01")),  # the same date
+    (None, ("adopt", "album", "1990-05-01")),  # no date to compare
+    ("1990-06", ("adopt", "album", "1990-05-01")),  # later in the year
+])
+def test_same_year_partial_dates_only_reduce_the_date_to_the_year(film_date, expected):
+    film = search_rec("film", film_date, "Song (From the film X)", 200000, ("artist-1",))
+    choice = film_case(film, album=["t1"], film=["t1"])
+    assert (choice[0] if expected == "no" else choice) == expected
+    other_length = search_rec("film", film_date, "Song", 260000, ("artist-1",))  # in the pool, does not qualify
+    choice = film_case(other_length, album=["t1"], film=["t1"])
+    assert (choice[0] if expected == "no" else choice) == expected
+
