@@ -15,26 +15,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   those of earlier recordings of the same artist and title (any length) via one batched `track/list_by_mbid` request
   (no API key, no fingerprinting). A shared AcoustID is shown as extra evidence with a link to the AcoustID track and
   gives the new class `F` (merge when the lengths match, else add "edit of"). At most one request per second, answers
-  cached per run, 10 s timeout; any failure (timeout, HTTP 429/5xx, an answer missing a requested recording or
-  otherwise unexpected) means no AcoustID evidence, warned once and never counted as a failed check.
+  cached per run, 10 s timeout; any failure (timeout, HTTP 429/5xx, an answer missing a requested recording or its
+  track list, or otherwise unexpected) means no AcoustID evidence - in `list` mode as well -, warned once and never
+  counted as a failed check.
 - New option `acoustid: list | adopt | off` (default `list`). `off` never asks AcoustID.
 - `acoustid: adopt` (opt-in): on import and `beet firstreleasedate`, a **suspect** track gets an earlier recording's
   date as original when two independent signals agree - a shared AcoustID track id and the same song by name
-  (exactly the same artist MBIDs and title) - and: every recording of the same artists and base title that shares
-  the AcoustID (any year, any title notes) has the same normalised disambiguation and exactly the same version words
-  (including "1962 recording", "new recording", remake, studio, orchestra, a year); the recording adopted from has a known length within ±5 s and a date from an
-  Official release at least a calendar year earlier; all qualifying recordings agree on the year; and no
-  non-qualifying recording sharing the AcoustID (bootleg-only, another length) may be earlier. Trimmed re-releases
-  stay class `F` (list only). Stored as `original_recording_first_release_date` + `mb_original_recordingid` with the
-  new marker field `original_recording_source = acoustid`; MusicBrainz' own date field is never changed, and a
-  MusicBrainz relationship always comes first.
+  (exactly the same artist MBIDs and title) - and: every recording of the same base title credited to at least one
+  of the track's artists that shares the AcoustID (any year, any title notes, "feat." credits included) has the same
+  normalised disambiguation and exactly the same version words (including "1962 recording", "new recording", remake,
+  studio, orchestra, a year) and is not earlier than the date adopted; the recording adopted from has a known length
+  within ±5 s and a date from an Official release at least a calendar year earlier; and all qualifying recordings
+  agree on the year. Trimmed re-releases stay class `F` (list only). The search for this check reads up to 3 pages
+  of 100 results; when there are more (or more than 30 recordings of that title) only a definite "nothing shares an
+  AcoustID" is decided, anything else is never adopted. Stored as `original_recording_first_release_date` +
+  `mb_original_recordingid` with the new marker field `original_recording_source = acoustid`; MusicBrainz' own date
+  field is never changed, and a MusicBrainz relationship always comes first.
 - Adopted values are recomputed on every refresh and re-import and only removed on a definite answer (a stored source
   the search missed is looked up directly, also on a re-import of the same files; a deleted source is a definite
   answer, a merged one is followed). When AcoustID or MusicBrainz cannot be asked they are kept - but only on the
   same recording, only while the track is still suspect and at least a calendar year earlier; a relationship-based
-  original then follows MusicBrainz' answer, an original date of unknown origin (file tag only) stays. `mbsync` drops an adopted value when the track is no longer suspect or matched with another
-  recording, `--remove` removes the marker too. After three AcoustID failures in a run, `adopt` makes no further
-  requests for it; an unexpected error in the adoption of one track is logged and never stops an import or refresh.
+  original then follows MusicBrainz' answer, an original date of unknown origin (file tag only) stays, on import and
+  in `beet firstreleasedate` alike. `mbsync` drops an adopted value when the track is no longer suspect or matched
+  with another recording, `--remove` removes the marker too. After three AcoustID failures in a run, `adopt` makes no
+  further requests for it; an unexpected error in the adoption of one track is logged and never stops an import or
+  refresh. Also with `acoustid: list` or `off`, a leftover adopted value is dropped on a refresh, at once when the
+  track is no longer suspect.
 - `--candidates`: class `FA` lists the tracks with a date adopted via AcoustID ("merge/link at MusicBrainz"), without
   a search or AcoustID request.
 - `beet firstreleasedate`: summary counter `adopted` (only shown when a date was adopted), and "adopted via AcoustID"
