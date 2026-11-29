@@ -103,12 +103,17 @@ recordings sound the same: every recording has a set of AcoustID track ids (audi
 the compilation recording and an earlier recording of the same artist share one, it is very likely the same audio.
 
 * **No key, no fingerprinting, never required.** The plugin only asks AcoustID which track ids are linked to the
-  recordings MusicBrainz already names (`track/list_by_mbid`, one batched request per track, at most one request
-  per second, 10 s timeout, answers cached per run). Your files are not fingerprinted and no API key is needed.
-  When AcoustID is slow or down (timeout, HTTP 429, 5xx, unexpected answer) there is simply no AcoustID evidence -
-  logged once, never a failed check, never a lost value; after three failures the run goes on without AcoustID.
-* **Any length.** A shared AcoustID catches trimmed re-releases that no length rule sees: Mac Miller's "Cold Feet"
-  on the 2022 "I Love Life, Thank You" is the 2011 mixtape audio, 17 s shorter (shared AcoustID `01fb091e`).
+  recordings MusicBrainz already names (`track/list_by_mbid`, up to 10 recording ids per request - the track and
+  9 earlier recordings take one request, 11 ids take two -, at most one request per second, 10 s timeout, answers
+  cached per run). Your files are not fingerprinted and no API key is needed. When AcoustID is slow or down
+  (timeout, HTTP 429, 5xx, an incomplete or unexpected answer) there is simply no AcoustID evidence - logged once,
+  never a failed check, never a lost value; after three failures the run goes on without AcoustID (and `adopt` stops
+  asking MusicBrainz for it, too).
+* **beets' `chroma` plugin** asks AcoustID as well during import (fingerprint lookups with its own key); this
+  plugin's requests come on top of those and keep their own limit of one per second.
+* **Any length - in the work list.** A shared AcoustID catches trimmed re-releases that no length rule sees: Mac
+  Miller's "Cold Feet" on the 2022 "I Love Life, Thank You" is the 2011 mixtape audio, 17 s shorter (shared AcoustID
+  `01fb091e`). Such a track is listed (`F`, "add edit of"), never adopted: adoption needs the same length.
 * **What it found on a real library** (10,097 tracks, 37 compilation tracks with a later year, 28 of them with an
   earlier matching recording at MusicBrainz): a shared AcoustID caught 6 cases with no false positive; "same artist,
   same title, length ±2 s" caught 16 with one false positive (a later re-recording); work and ISRC caught none.
@@ -127,13 +132,17 @@ point at the same earlier recording - and all of these hold:
 
 * the track is marked suspect (a compilation date that is not earlier than the compilation) and does not call itself
   a remix, edit, mix or remaster (those belong linked at MusicBrainz, see `V`);
-* the earlier recording carries exactly the same version words as the track (live, demo, acoustic, instrumental,
-  remaster, radio edit, single version, "... 's Version", ...) - a shared AcoustID with a recording that has other
-  version words is treated as conflicting evidence, and nothing is adopted;
-* its date comes from an **Official** release (not only a Bootleg, Promotion or Pseudo-Release), and it is at least
-  one calendar year earlier than the track's own date;
-* all recordings that qualify agree on the year (if their full dates differ, only the year is adopted); otherwise the
-  track is only listed.
+* every earlier recording sharing the AcoustID has the same disambiguation (compared without case and punctuation)
+  and exactly the same version words as the track (live, demo, acoustic, instrumental, remaster, radio edit, single
+  version, "1962 recording", "recorded 1975", "new recording", remake, studio, orchestra, a year, "... 's
+  Version", ...). A single mis-submitted fingerprint can link a re-recording by the same artist, so anything else is
+  treated as conflicting evidence, and nothing is adopted;
+* the recording adopted from has a known length within ±5 s of the track's (a trimmed or extended release is an
+  edit: listed as `F`, not adopted), and its date comes from an **Official** release (not only a Bootleg, Promotion
+  or Pseudo-Release) at least one calendar year earlier than the track's own date;
+* all recordings that qualify agree on the year (if their full dates differ, only the year is adopted), and no
+  recording sharing the AcoustID that does not qualify (bootleg-only, another length) may be earlier; otherwise the
+  track is only listed. More than 30 earlier recordings with the same title are not decided at all.
 
 An adopted date is stored like a remix source: `original_recording_first_release_date`, `mb_original_recordingid`,
 and the marker `original_recording_source = acoustid`; the tag `ORIGINAL_RECORDING_FIRSTRELEASEDATE` is written, so
@@ -142,14 +151,20 @@ MusicBrainz always comes first. Adopted tracks are listed in `--candidates` as c
 merge/link at MusicBrainz"): once the recording is merged or linked there, the next refresh takes MusicBrainz' own
 data and drops the adopted value.
 
-Every refresh (`beet firstreleasedate`, re-import) decides afresh: a value that is no longer backed (AcoustID link
-gone, track no longer suspect, `acoustid` set to `list` or `off`) is removed, from the file too. When MusicBrainz or
-AcoustID cannot be asked, the stored value is kept. `mbsync` makes no requests; it drops an adopted value when the
-new data no longer marks the track suspect or matches another recording. `--remove` removes the marker with all
-other fields.
+Every refresh (`beet firstreleasedate`, re-import) decides afresh, and an adopted value is only removed on a
+definite answer: AcoustID answered and the two recordings no longer share a track, the track is no longer suspect,
+MusicBrainz now has a relationship, the rule above no longer holds, or `acoustid` is set to `list` or `off`. When
+the search does not return the stored source recording, it is looked up directly instead of being dropped. When
+MusicBrainz or AcoustID cannot be asked (or a release status cannot be told), the stored adopted value is kept and
+must still be at least a calendar year earlier; a relationship-based original then follows MusicBrainz' answer. A
+re-import onto **another** recording drops an adopted value it cannot re-check. `mbsync` makes no requests; it drops
+an adopted value when the new data no longer marks the track suspect or matches another recording. `--remove`
+removes the marker with all other fields.
 
-Cost of `adopt` (suspect tracks only): the recording lookup (shared with `follow_versions`), one MusicBrainz search,
-one AcoustID request and one release browse per candidate sharing an AcoustID - on every refresh.
+Cost of `adopt` (suspect tracks only, on every import and refresh): the recording lookup (shared with
+`follow_versions`), one MusicBrainz search (a failed search is not repeated in the same run), a lookup of a stored
+source the search missed, AcoustID requests (10 recording ids each) and one release browse (up to 3 pages of 100)
+per candidate sharing an AcoustID with the same length.
 
 ## Compared to other plugins
 
@@ -158,7 +173,7 @@ All of them tackle the same issue; they make different trade-offs. In short:
 | | firstreleasedate | [oldestdate](https://github.com/kernitus/beets-oldestdate) | [recordingdate](https://github.com/tweitzel/beets-recordingdate) | [yearfixer](https://github.com/adamjakab/BeetsPluginYearFixer) |
 | --- | --- | --- | --- | --- |
 | Source of the date | recording's `first-release-date` (+ remix/edit source) | oldest date among the recordings of the **work** (several approaches in forks) | oldest release of the recording + linked recordings | first release date from MusicBrainz, else **mean** year of album/artist |
-| Extra requests on import | none (version links: 1 per compilation track) | several per track | several per track | no import hook (command only) |
+| Extra requests on import | none (version links: 1 per compilation track; `acoustid: adopt`: a search, AcoustID and release browses per suspect track) | several per track | several per track | no import hook (command only) |
 | Changes `year`/DATE | never | optional | optional | yes (`year`, `original_year`) |
 | Finds unmerged older duplicates | flags them, lists evidence (`--candidates`); optional adoption via AcoustID + title | yes, via the work – can also pick up re-recordings, live or cover versions | partly, via links | no |
 | Status | maintained, beets 2.14+ | original last active 2023 (beets 1.6); active forks | abandoned by its author | last active 2024 |
@@ -233,7 +248,8 @@ Tags: Vorbis/FLAC/APE as above, ID3 `TXXX:<name>`, MP4 `----:com.apple.iTunes:<n
   kept - and `tag_retry=…` when a tag deletion that failed earlier was written again). Run it after `mbsync`, too.
 * **Undo:** `beet firstreleasedate --remove [-n] [QUERY]` removes all fields of the plugin from the database and
   deletes its tags from the files (beets' `modify field!` only clears the database); running the fill again restores
-  everything.
+  everything. A missing or unreadable file is counted as an error, but its database fields are removed anyway and
+  its tags are deleted on the next successful write.
 * **MusicBrainz work list:** `beet firstreleasedate --candidates [--all] [--status] [QUERY]` – read-only, it never
   changes a field, a file or MusicBrainz; a human decides and edits. Each entry has a class, the evidence, what the
   MusicBrainz guidelines say to do, and links:
@@ -242,7 +258,7 @@ Tags: Vorbis/FLAC/APE as above, ID3 `TXXX:<name>`, MP4 `----:com.apple.iTunes:<n
   | --- | --- |
   | `A` | another recording with the same ISRC came out in an earlier year – almost certainly a duplicate |
   | `F` | an earlier recording of the same artist and title shares an AcoustID with this one - very likely the same audio, at any length; says whether to merge (same length) or to add "edit of" (trimmed). Not with `acoustid: off` |
-  | `FA` | the earlier date was adopted via AcoustID (`acoustid: adopt`) - merge or link at MusicBrainz; no request |
+  | `FA` | the earlier date was adopted via AcoustID (`acoustid: adopt`) - merge or link at MusicBrainz; read from the library, no search or AcoustID request (only the class `M` lookup in `follow_versions` scope) |
   | `B1` / `B2` | same artist and title, earlier year, length within ±2 s (`B1`) or ±3–5 s / unknown (`B2`, only with `--all`). A candidate whose date only comes from a Bootleg, Promotion or Pseudo-Release never makes a `B1` (shown as `B2` with a note). For a version of its own ("acoustic", "mix", "live") only a candidate with the same version words counts |
   | `W` | same work, credited to exactly the same artists, earlier year, length within ±5 s, not marked live/cover/partial/instrumental/medley at MusicBrainz, no music video, no re-recording ("… 's Version") |
   | `V` | remix/edit/remaster without a link to its source |
@@ -324,12 +340,13 @@ so the plugin deliberately does not do that.
 * `follow_versions` costs one extra recording lookup per track (only compilations by default); `beet firstreleasedate`
   makes one release lookup per album.
 * `--candidates` per listed suspect track: one search, one ISRC lookup plus one per ISRC (max. 3), and the work's
-  recordings (100 per request, up to `max_work_recordings`, each work only once); up to five release browses for
-  the status of `B1`/`F` candidates; one AcoustID request (unless `acoustid: off`); one recording lookup per track
-  in `follow_versions` scope (compilations by default) for class `M`; one to three release browses per track for
-  class `S`. Classes `I` and `FA` need no request at all.
-* `acoustid: adopt` adds, per suspect track on import and refresh, a search, an AcoustID request and a release
-  browse per candidate sharing an AcoustID.
+  recordings (100 per request, up to `max_work_recordings`, each work only once); release browses (up to 3 pages
+  of 100 each) for the status of at most five `B1`/`F` candidates; AcoustID requests for up to 10 earlier
+  recordings plus the track (10 ids per request, so usually one, at most two; none with `acoustid: off`); one
+  recording lookup per track in `follow_versions` scope (compilations by default) for class `M`; one to three
+  release browses per track for class `S`. Class `I` needs no request; class `FA` only the class `M` lookup.
+* `acoustid: adopt` adds, per suspect track on import and refresh, the requests listed under
+  [AcoustID evidence](#acoustid-evidence).
 * AcoustID (`api.acoustid.org`, no key) is asked at most once per second - its limit is three per second.
 * All requests go through beets' own MusicBrainz client, so beets' rate limit (1 request per second on the public
   server), retries, user agent and server settings from your `musicbrainz:` config apply. Filling a large library

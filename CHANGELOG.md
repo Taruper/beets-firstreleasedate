@@ -15,20 +15,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   those of earlier recordings of the same artist and title (any length) via one batched `track/list_by_mbid` request
   (no API key, no fingerprinting). A shared AcoustID is shown as extra evidence with a link to the AcoustID track and
   gives the new class `F` (merge when the lengths match, else add "edit of"). At most one request per second, answers
-  cached per run, 10 s timeout; any failure (timeout, HTTP 429/5xx, unexpected answer) means no AcoustID evidence,
-  warned once and never counted as a failed check.
+  cached per run, 10 s timeout; any failure (timeout, HTTP 429/5xx, an answer missing a requested recording or
+  otherwise unexpected) means no AcoustID evidence, warned once and never counted as a failed check.
 - New option `acoustid: list | adopt | off` (default `list`). `off` never asks AcoustID.
 - `acoustid: adopt` (opt-in): on import and `beet firstreleasedate`, a **suspect** track gets an earlier recording's
   date as original when two independent signals agree - a shared AcoustID track id and the same song by name
-  (exactly the same artist MBIDs and title) - and the earlier recording has exactly the same version words, a date
-  from an Official release at least a calendar year earlier, and all qualifying recordings agree on the year. Stored
-  as `original_recording_first_release_date` + `mb_original_recordingid` with the new marker field
-  `original_recording_source = acoustid`; MusicBrainz' own date field is never changed, and a MusicBrainz
-  relationship always comes first. Recomputed on every refresh and re-import, kept when MusicBrainz or AcoustID cannot
-  be asked; `mbsync` drops it when the track is no longer suspect or matched with another recording. `--remove`
-  removes the marker too.
+  (exactly the same artist MBIDs and title) - and: every earlier recording sharing the AcoustID has the same
+  normalised disambiguation and exactly the same version words (including "1962 recording", "new recording",
+  remake, studio, orchestra, a year); the recording adopted from has a known length within ±5 s and a date from an
+  Official release at least a calendar year earlier; all qualifying recordings agree on the year; and no
+  non-qualifying recording sharing the AcoustID (bootleg-only, another length) may be earlier. Trimmed re-releases
+  stay class `F` (list only). Stored as `original_recording_first_release_date` + `mb_original_recordingid` with the
+  new marker field `original_recording_source = acoustid`; MusicBrainz' own date field is never changed, and a
+  MusicBrainz relationship always comes first.
+- Adopted values are recomputed on every refresh and re-import and only removed on a definite answer (a stored source
+  the search missed is looked up directly). When AcoustID or MusicBrainz cannot be asked they are kept - but only on
+  the same recording, and only while at least a calendar year earlier; a relationship-based original then follows
+  MusicBrainz' answer. `mbsync` drops an adopted value when the track is no longer suspect or matched with another
+  recording, `--remove` removes the marker too. After three AcoustID failures in a run, `adopt` makes no further
+  requests for it; an unexpected error in the adoption of one track is logged and never stops an import or refresh.
 - `--candidates`: class `FA` lists the tracks with a date adopted via AcoustID ("merge/link at MusicBrainz"), without
-  any request.
+  a search or AcoustID request.
 - `beet firstreleasedate`: summary counter `adopted` (only shown when a date was adopted), and "adopted via AcoustID"
   in the change line.
 
@@ -43,7 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--candidates`: a candidate whose date only comes from a Bootleg, Promotion or Pseudo-Release no longer makes a
   `B1`; it is downgraded to `B2` and marked "date only from a Bootleg/Promotion/Pseudo-Release" (up to five status
   checks per track). Candidates whose base title matches but whose title notes differ show their full title.
-- Release browses and recording searches are cached for the run.
+- "Original Mix" / "Original Version" in a title no longer count as a remix or another version.
+- `--candidates`: the release-status checks are only spent on candidates that can make a `B1` (same kind of version).
+- Release browses and recording searches are cached for the run; a failed search is not repeated in the same run,
+  and the plugin no longer waits 10 + 20 s on top of beets' own retries.
+- `--remove` on a missing or unreadable file removes the database fields anyway and deletes the tags on the next
+  successful write (counted as an error).
 
 ## [0.2.1] - 2026-11-29
 
