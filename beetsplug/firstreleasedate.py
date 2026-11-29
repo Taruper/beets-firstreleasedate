@@ -289,6 +289,84 @@ class LookupFailed(Exception):
     """A MusicBrainz request failed: the answer is unknown - never treat that as "no original" (would delete data)."""
 
 
+ACOUSTID_URL = "https://api.acoustid.org/v2/track/list_by_mbid"
+ACOUSTID_USER_AGENT = "beets-firstreleasedate (+https://github.com/Taruper/beets-firstreleasedate)"
+ACOUSTID_INTERVAL = 1.0  # seconds between requests - AcoustID allows 3 per second, we use at most 1
+ACOUSTID_TIMEOUT = 10.0
+ACOUSTID_BATCH = 10  # recording ids per request
+ACOUSTID_MAX_FAILURES = 3  # failed requests after which AcoustID is not asked again in this run
+ACOUSTID_MAX_CANDIDATES = 10  # earlier recordings compared per track
+ACOUSTID_MODES = ("off", "list", "adopt")
+
+
+class AcoustIDClient:
+    """AcoustID track ids linked to MusicBrainz recordings - `track/list_by_mbid`, which needs no API key and no
+    fingerprint. Never required: any failure (timeout, HTTP 429/5xx, unexpected answer) gives None ("unknown"),
+    logged once; after ACOUSTID_MAX_FAILURES failures the run goes on without AcoustID. Answers are cached for the
+    run; at most one request per ACOUSTID_INTERVAL seconds."""
+
+    def __init__(self, log, get=None, interval: float = ACOUSTID_INTERVAL, timeout: float = ACOUSTID_TIMEOUT):
+        self._log = log
+        self._get = get
+        self._interval, self._timeout = interval, timeout
+        self._cache: dict[str, frozenset[str]] = {}
+        self._last = None  # time.monotonic() when the last request ended
+        self.failures = 0
+        self.requests = 0
+
+    def _http_get(self, url, **kwargs):
+        if self._get is not None:
+            return self._get(url, **kwargs)
+        import requests  # a dependency of beets
+
+        return requests.get(url, **kwargs)
+
+    def _wait(self) -> None:
+        if self._last is not None:
+            delay = self._last + self._interval - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+
+    def tracks(self, mbids) -> dict[str, frozenset[str]] | None:
+        """{recording id: AcoustID track ids (empty when none)} for all `mbids`, or None when AcoustID could not be
+        asked - unknown, never "no AcoustID"."""
+        mbids = list(dict.fromkeys(m for m in mbids if m))
+        missing = [m for m in mbids if m not in self._cache]
+        if missing and self.failures >= ACOUSTID_MAX_FAILURES:
+            return None
+        for start in range(0, len(missing), ACOUSTID_BATCH):
+            chunk = missing[start:start + ACOUSTID_BATCH]
+            self._wait()
+            try:
+                self.requests += 1
+                response = self._http_get(
+                    ACOUSTID_URL, params=[("format", "json"), ("batch", "1"), *(("mbid", m) for m in chunk)],
+                    timeout=self._timeout, headers={"User-Agent": ACOUSTID_USER_AGENT})
+                if response.status_code != 200:
+                    raise ValueError(f"HTTP {response.status_code}")
+                found = self._parse(response.json(), chunk)
+            except Exception as exc:  # noqa: BLE001 – AcoustID is optional evidence, never a reason to fail
+                self.failures += 1
+                if self.failures == 1:
+                    self._log.warning("firstreleasedate: AcoustID not available, going on without it: {0}", exc)
+                return None
+            finally:
+                self._last = time.monotonic()
+            self._cache.update(found)
+        return {m: self._cache[m] for m in mbids}
+
+    @staticmethod
+    def _parse(data, chunk: list[str]) -> dict[str, frozenset[str]]:
+        if not isinstance(data, dict) or data.get("status") != "ok" or not isinstance(data.get("mbids"), list):
+            raise ValueError(f"unexpected answer: {str(data)[:200]}")
+        found = {m: frozenset() for m in chunk}  # a recording AcoustID does not list has no track
+        for entry in data["mbids"]:
+            if isinstance(entry, dict) and entry.get("mbid") in found:
+                found[entry["mbid"]] = frozenset(t["id"] for t in entry.get("tracks") or []
+                                                 if isinstance(t, dict) and t.get("id"))
+        return found
+
+
 class YearType(types.Integer):
     """beets integer (0 = unknown, numeric queries) that formats an unknown year as empty text, not '0'."""
 
@@ -402,6 +480,8 @@ OTHER_PERFORMANCE_ATTRIBUTES = {"live", "cover", "partial", "instrumental", "med
 # console output stays ASCII apart from "±" (Windows consoles show an en dash or an ellipsis as "?")
 EVIDENCE_LABELS = {
     "A": "same ISRC as a recording from an earlier year - almost certainly the same recording, entered twice",
+    "F": "same AcoustID (audio fingerprint) as an earlier recording of the same artist and title - very likely the "
+         "same audio, check",
     "B1": "same artist and title, length ±2 s, earlier year, not only from a Bootleg/Promotion/Pseudo-Release - "
           "possibly the same recording, check",
     "W": "same artist, same work, earlier year, length ±5 s, neither live nor cover according to MusicBrainz - "
@@ -416,7 +496,7 @@ EVIDENCE_LABELS = {
     "I": "an ISRC of this track was assigned in an earlier year than the stored first release - evidence to check, "
          "never applied",
 }
-LISTED = {"A", "B1", "W", "V", "M", "S", "I"}
+LISTED = {"A", "F", "B1", "W", "V", "M", "S", "I"}
 OWN_VERSION_RE = re.compile(r"\b(live|remix|remixed|mix|version|edit|cover|re-?recorded|re-?recording|acoustic|demo|"
                             r"dub|instrumental|unplugged|extended|rework|reprise|medley)\b", re.IGNORECASE)
 
@@ -476,6 +556,18 @@ def version_notes(recording: dict, item=None) -> str:
     remastered)", "Rock Me Amadeus (The Gold mix - rough)") - the track's title when the lookup has none."""
     title = recording.get("title") or (item.get("title") if item is not None else "") or ""
     return f"{title_version_part(title)} {recording.get('disambiguation') or ''}".strip()
+
+
+def acoustid_case(hits: list) -> tuple[str, str]:
+    """(case, action) for class F: merge when the lengths match, else a link ("edit of") - MusicBrainz merges only
+    identical recordings, a trimmed re-release is an edit."""
+    diffs = [c[2] for c, _ in hits]
+    if diffs and all(d is not None and d <= LENGTH_TOLERANCE for d in diffs):
+        return ("the same audio as an earlier recording (shared AcoustID), entered twice",
+                "check a merge (into the older recording), only if identical")
+    return ("the same audio as an earlier recording (shared AcoustID), but the length differs (trimmed or extended)",
+            "add the relationship \"edit of\" from this recording to the earlier one (no merge: lengths differ) - "
+            "the plugin then follows it")
 
 
 def base_title(title: str) -> str:
@@ -680,12 +772,15 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         from beets.library import Item
 
         Item._media_tag_fields = Item._media_tag_fields | set(TAG_FIELDS)
-        self.config.add({"follow_versions": "compilations", "max_work_recordings": 200})
+        self.config.add({"follow_versions": "compilations", "max_work_recordings": 200, "acoustid": "list"})
         for year_field, date_field in COMPUTED_YEARS.items():
             self.template_fields[year_field] = lambda item, field=date_field: year_of(item.get(field))
         self._lookups: dict[str, dict] = {}
         self._works: dict[str, tuple[list[dict], int]] = {}
         self._release_lists: dict[tuple[str, int], list[dict] | None] = {}
+        self._searches: dict[tuple[str, str], list[dict]] = {}
+        self._acoustid: AcoustIDClient | None = None
+        self._mode_warned = False
         # beets' re-import (`import -L`, same path again) copies the old flexible fields back after the new match
         # was applied; values this plugin decides on must come from the new match instead (removals are re-applied
         # in the import stage below, because beets only skips copying a field that has a new, non-empty value)
@@ -784,6 +879,43 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                     raise LookupFailed(recording_id) from exc
                 return {}
         return self._lookups[recording_id]
+
+    def acoustid_mode(self) -> str:
+        """"off" (never ask AcoustID), "list" (evidence in --candidates, default) or "adopt" (also adopt dates)."""
+        value = self.config["acoustid"].get()
+        if value is False or value is None:  # YAML reads `off` / `no` as false
+            return "off"
+        text = str(value).strip().lower()
+        if text in ("off", "no", "false", "0", "none", ""):
+            return "off"
+        if text in ("list", "adopt"):
+            return text
+        if text not in ("yes", "true", "1", "on") and not self._mode_warned:
+            self._mode_warned = True
+            self._log.warning("firstreleasedate: acoustid: {0!r} unknown (off, list, adopt) - using list", value)
+        return "list"
+
+    def _acoustid_client(self) -> AcoustIDClient:
+        if self._acoustid is None:
+            self._acoustid = AcoustIDClient(self._log)
+        return self._acoustid
+
+    def _acoustid_evidence(self, item, results) -> list[tuple[Candidate, list[str]]]:
+        """[(earlier recording of the same artist and title, AcoustID track ids it shares with the track)] - any
+        length (trimmed re-releases differ by half a minute). [] when AcoustID is off or not reachable."""
+        own = year_of(item.get(DATE_FIELD))
+        if self.acoustid_mode() == "off" or not own:
+            return []
+        pool = [c for c in candidates(item, results, tolerance=None) if 0 < year_of(c.date) < own]
+        pool = sorted(pool, key=lambda c: _sort_key(parse_date(c.date)))[:ACOUSTID_MAX_CANDIDATES]
+        if not pool:
+            return []
+        tracks = self._acoustid_client().tracks([item.mb_trackid, *(c.id for c in pool)])
+        if not tracks or not tracks.get(item.mb_trackid):
+            return []
+        own_ids = tracks[item.mb_trackid]
+        return [(c, sorted(own_ids & tracks.get(c.id, frozenset()))) for c in pool
+                if own_ids & tracks.get(c.id, frozenset())]
 
     def wants_versions(self, item) -> bool:
         mode = str(self.config["follow_versions"].get()).lower()
@@ -1213,18 +1345,27 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 if total > len(recordings):
                     work_note = f"work has {total} recordings, only {len(recordings)} checked (max_work_recordings)"
             own = self._lookup(item.mb_trackid, strict=True) if unlinked else rec
-            doubtful, unchecked = self._not_for_b1(item, found)
+            # AcoustID is optional evidence: not reachable means no F, never a failed check
+            acoustid_hits = self._acoustid_evidence(item, results)
+            doubtful, unchecked = self._not_for_b1(item, found, [c for c, _ in acoustid_hits])
         except LookupFailed:
             totals["failed"] += 1  # incomplete evidence: no class, the next run tries again
             return
-        klass = evidence_class(item, rec, isrc_hits, found, unlinked, work_hits, not_for_b1=doubtful | unchecked)
+        klass = evidence_class(item, rec, isrc_hits, found, unlinked, work_hits, acoustid_hits,
+                               not_for_b1=doubtful | unchecked)
         totals[klass] += 1
         if klass not in LISTED and not (show_all and klass == "B2"):
             return
-        self._header(klass, item, *case_of(unlinked, version_notes(own, item)))
+        if klass == "F":
+            self._header(klass, item, *acoustid_case(acoustid_hits))
+        else:
+            self._header(klass, item, *case_of(unlinked, version_notes(own, item)))
         for hit in isrc_hits[:3]:
             ui.print_(f"    same ISRC: {hit.get('first_release_date') or '?'}  "
                       f"https://musicbrainz.org/recording/{hit['id']}")
+        for candidate, shared in acoustid_hits[:3]:
+            ui.print_(f"    same AcoustID: {self._describe(candidate, doubtful)}  "
+                      f"https://acoustid.org/track/{shared[0]}")
         for candidate in found[:3]:
             ui.print_(f"    candidate: {self._describe(candidate, doubtful)}")
         for candidate in work_hits[:3]:

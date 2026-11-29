@@ -224,17 +224,33 @@ class FakeAPI:
         return {}
 
 
-def plugin_with(api=None, **config):
+def plugin_with(api=None, acoustid=None, **config):
     """There is only one plugin instance (beets registers its tag fields globally); configured afresh per test."""
     plugin = the_plugin()
     for key, value in {"follow_versions": "compilations", "max_work_recordings": 200, "acoustid": "list",
                        **config}.items():
+        if key == "acoustid_mode":
+            key = "acoustid"
         plugin.config[key] = value
     plugin._lookups, plugin._works, plugin._release_lists = {}, {}, {}
     for replaced in ("_lookup", "wants_versions", "_mb"):  # replaced by an earlier test
         plugin.__dict__.pop(replaced, None)
     plugin._api = api or FakeAPI()
+    plugin._searches = {}
+    plugin._acoustid = fr.AcoustIDClient(plugin._log, get=acoustid or no_acoustid, interval=0)
     return plugin
+
+
+def no_acoustid(url, **kwargs):
+    pytest.fail(f"unexpected AcoustID request {kwargs.get('params')}")  # BaseException: not swallowed by the client
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    """No test may reach the internet: AcoustID and MusicBrainz are replaced by fakes."""
+    import requests
+
+    monkeypatch.setattr(requests, "get", lambda *a, **k: pytest.fail(f"network request {a}"))
 
 
 @pytest.fixture
@@ -1009,10 +1025,10 @@ def test_worklist_downgrades_a_bootleg_only_candidate(lib, capsys):
     api = FakeAPI(searches={"La La 69": [search_rec("21e57a34", "2008", title="La La 69", length=178000,
                                                     artists=("cm",))]},
                   releases={"21e57a34": [release("soa", "Bootleg", "2008")]})
-    totals = plugin_with(api, acoustid="off").worklist(lib, [])
+    totals = plugin_with(api, acoustid_mode="off").worklist(lib, [])
     assert totals["B1"] == 0 and totals["B2"] == 1
     assert "[B2]" not in capsys.readouterr().out  # weak hints only with --all
-    plugin_with(api, acoustid="off").worklist(lib, [], show_all=True)
+    plugin_with(api, acoustid_mode="off").worklist(lib, [], show_all=True)
     out = capsys.readouterr().out
     assert "[B2]" in out and "date only from a Bootleg/Promotion/Pseudo-Release" in out
 
@@ -1022,7 +1038,7 @@ def test_worklist_keeps_b1_for_an_official_candidate(lib, capsys):
     api = FakeAPI(searches={"Can't You See": [search_rec("d6f65017", "1996-03-19", title="Can't You See",
                                                          length=179000, artists=("cm",))]},
                   releases={"d6f65017": [release("toughest", "Official", "1996-03-19")]})
-    assert plugin_with(api, acoustid="off").worklist(lib, [])["B1"] == 1
+    assert plugin_with(api, acoustid_mode="off").worklist(lib, [])["B1"] == 1
     assert "[B1]" in capsys.readouterr().out
     assert ("release", "d6f65017", 0) in api.calls
 
@@ -1042,3 +1058,163 @@ def test_official_first_release():
                                               release("lp", "Official", "2022")]) is False
     assert fr.official_first_release("2011", [release("lp", "Official", "2022")]) is None  # not explained
     assert fr.official_first_release("2011", None) is None  # too many releases to tell
+
+
+# AcoustID: key-free track/list_by_mbid, optional evidence (class F)
+
+class FakeResponse:
+    def __init__(self, status=200, data=None):
+        self.status_code, self.data = status, data
+
+    def json(self):
+        if isinstance(self.data, Exception):
+            raise self.data
+        return self.data
+
+
+def acoustid_server(links, status=200, answer=None, fail=None):
+    """Fake AcoustID: `links` {recording id: [AcoustID track ids]}; `fail`: exception to raise (timeout & co.)."""
+    calls = []
+
+    def get(url, params=None, timeout=None, headers=None):
+        mbids = [value for key, value in params if key == "mbid"]
+        calls.append({"url": url, "params": list(params), "timeout": timeout, "mbids": mbids})
+        if fail is not None:
+            raise fail
+        data = answer if answer is not None else {
+            "status": "ok", "mbids": [{"mbid": m, "tracks": [{"id": t} for t in links.get(m, ())]}
+                                      for m in mbids if m in links]}
+        return FakeResponse(status, data)
+
+    get.calls = calls
+    return get
+
+
+# Mac Miller "Cold Feet": the 2022 recording on "I Love Life, Thank You" (2022 compilation of the 2011 mixtape) is
+# the 2011 mixtape audio trimmed by 17 s - they share AcoustID 01fb091e. a61d5e4d is a 2011 bootleg recording.
+COLD_FEET = "561a41f8-c04a-452c-a145-62cd9f77f0cc"
+COLD_FEET_2011 = "4783238a-c783-42fa-b965-77028eff1396"
+COLD_FEET_BOOTLEG = "a61d5e4d-21ad-4edb-883d-7c3491a54f12"
+MAC_MILLER = "a0e8a1b1-5f8f-475a-a253-17415c17d0ff"
+SHARED = "01fb091e-14a7-4b3a-b300-ff5bc5d55005"
+COLD_FEET_ACOUSTIDS = {COLD_FEET: [SHARED], COLD_FEET_2011: ["dfb2c962-f485-4286-adf3-cad16abc7db6", SHARED],
+                       COLD_FEET_BOOTLEG: ["dfb2c962-f485-4286-adf3-cad16abc7db6"]}
+
+
+def cold_feet_api(**extra_searches):
+    return FakeAPI(
+        searches={"Cold Feet": [search_rec(COLD_FEET, "2022-07-22", "Cold Feet", 95000, (MAC_MILLER,)),
+                                search_rec(COLD_FEET_2011, "2011-10-14", "Cold Feet", 113000, (MAC_MILLER,)),
+                                search_rec(COLD_FEET_BOOTLEG, "2011", "Cold Feet", None, (MAC_MILLER,))],
+                  **extra_searches},
+        releases={COLD_FEET_2011: [release("mixtape", "Official", "2011-10-14"),
+                                   release("reissue", "Official", "2025-07-11")],
+                  COLD_FEET_BOOTLEG: [release("mac-yellow", "Bootleg", "2011")]},
+        recordings={COLD_FEET: {"title": "Cold Feet", "disambiguation": "", "first_release_date": "2022-07-22"}})
+
+
+def cold_feet(lib, **extra):
+    item = BeetsItem(title="Cold Feet", artist="Mac Miller", album="I Love Life, Thank You", mb_trackid=COLD_FEET,
+                     mb_artistid=MAC_MILLER, mb_albumid="b0893d3c-2d6b-4a12-b1fe-341f594485d5", mb_releasetrackid="rt",
+                     length=96.0, comp=True, data_source="MusicBrainz", path=b"/cold-feet.mp3")
+    item.update({fr.DATE_FIELD: "2022-07-22", fr.SUSPECT_FIELD: 1, **extra})
+    lib.add_album([item])
+    return item
+
+
+def test_acoustid_client_asks_key_free_in_batches_and_caches():
+    server = acoustid_server({"a": ["t1"], "b": ["t1", "t2"]})
+    client = fr.AcoustIDClient(None, get=server, interval=0)
+    assert client.tracks(["a", "b", "c"]) == {"a": frozenset({"t1"}), "b": frozenset({"t1", "t2"}), "c": frozenset()}
+    call = server.calls[0]
+    assert call["url"] == "https://api.acoustid.org/v2/track/list_by_mbid"
+    assert ("format", "json") in call["params"] and ("batch", "1") in call["params"]
+    assert call["mbids"] == ["a", "b", "c"] and not [k for k, _ in call["params"] if k in ("client", "meta")]
+    assert call["timeout"] == fr.ACOUSTID_TIMEOUT
+    client.tracks(["b", "a"])
+    assert len(server.calls) == 1  # cached for the run
+    client.tracks([f"m{i}" for i in range(12)])
+    assert [len(c["mbids"]) for c in server.calls[1:]] == [10, 2]  # batches of ACOUSTID_BATCH
+
+
+def test_acoustid_client_waits_a_second_between_requests(monkeypatch):
+    now, sleeps = [100.0], []
+    monkeypatch.setattr(fr.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(fr.time, "sleep", lambda s: sleeps.append(s) or now.__setitem__(0, now[0] + s))
+    client = fr.AcoustIDClient(None, get=acoustid_server({}))
+    client.tracks(["a"])
+    now[0] += 0.25
+    client.tracks(["b"])
+    assert sleeps == [pytest.approx(0.75)]
+
+
+class ListLog:
+    def __init__(self):
+        self.warnings = []
+
+    def warning(self, *args):
+        self.warnings.append(args)
+
+
+@pytest.mark.parametrize("server", [
+    acoustid_server({}, fail=OSError("timed out")),
+    acoustid_server({}, status=429, answer={"status": "error", "error": {"message": "rate limit"}}),
+    acoustid_server({}, status=503, answer={}),
+    acoustid_server({}, answer=ValueError("not JSON")),
+    acoustid_server({}, answer={"status": "error", "error": {"code": 3}}),
+    acoustid_server({}, answer={"status": "ok", "mbids": "nonsense"}),
+], ids=["timeout", "429", "503", "no-json", "error", "unexpected"])
+def test_acoustid_failures_are_unknown_not_empty(server):
+    log = ListLog()
+    client = fr.AcoustIDClient(log, get=server, interval=0)
+    assert client.tracks(["a"]) is None
+    assert client.tracks(["b"]) is None and client.tracks(["c"]) is None
+    assert client.tracks(["d"]) is None
+    assert len(server.calls) == fr.ACOUSTID_MAX_FAILURES  # then the run goes on without AcoustID
+    assert len(log.warnings) == 1  # warned once
+
+
+def test_worklist_shows_shared_acoustid_as_class_f(lib, capsys):
+    cold_feet(lib)
+    server = acoustid_server(COLD_FEET_ACOUSTIDS)
+    totals = plugin_with(cold_feet_api(), acoustid=server).worklist(lib, [])
+    out = capsys.readouterr().out
+    assert totals["F"] == 1 and totals["failed"] == 0
+    assert f"same AcoustID: 2011-10-14  https://musicbrainz.org/recording/{COLD_FEET_2011}  (length ±17 s)" in out
+    assert f"https://acoustid.org/track/{SHARED}" in out
+    assert '"edit of"' in out  # 17 s shorter: a link, not a merge
+    assert COLD_FEET_BOOTLEG not in out.split("same AcoustID")[1]  # shares an AcoustID with the 2011 one, not ours
+    assert len(server.calls) == 1 and set(server.calls[0]["mbids"]) == {COLD_FEET, COLD_FEET_2011, COLD_FEET_BOOTLEG}
+    assert fr.ORIG_DATE_FIELD not in lib.items().get().keys()  # list mode: read-only
+
+
+def test_worklist_without_acoustid_stays_as_before(lib):
+    cold_feet(lib)
+    totals = plugin_with(cold_feet_api(), acoustid_mode="off").worklist(lib, [])  # no_acoustid fails on a request
+    assert totals["F"] == 0 and totals["B2"] == 1  # the 2011 bootleg, length unknown
+
+
+def test_worklist_with_acoustid_down_is_not_a_failed_check(lib):
+    cold_feet(lib)
+    server = acoustid_server({}, fail=OSError("timed out"))
+    totals = plugin_with(cold_feet_api(), acoustid=server).worklist(lib, [])
+    assert totals["F"] == 0 and totals["B2"] == 1 and totals["failed"] == 0
+
+
+def test_shared_acoustid_with_big_length_difference_is_found():
+    # Mac Miller "Willie Dynamite": 31 s shorter than the 2011 recording - no length rule sees it, AcoustID does
+    item = Item(title="Willie Dynamite", mb_trackid="own", mb_artistid="mm", length=150.0, **{fr.DATE_FIELD: "2022"})
+    results = [search_rec("e5161e8f", "2011-10-14", "Willie Dynamite", 181000, ("mm",))]
+    assert fr.candidates(item, results) == []
+    plugin = plugin_with(acoustid=acoustid_server({"own": ["58f3eeea"], "e5161e8f": ["58f3eeea"]}))
+    hits = plugin._acoustid_evidence(item, results)
+    assert [(c.id, c.diff, shared) for c, shared in hits] == [("e5161e8f", 31, ["58f3eeea"])]
+    assert fr.evidence_class(item, {}, [], [], False, (), hits) == "F"
+
+
+def test_acoustid_mode_values():
+    plugin = plugin_with()
+    for value, mode in [("list", "list"), ("adopt", "adopt"), ("off", "off"), (False, "off"), ("no", "off"),
+                        (True, "list"), ("ADOPT", "adopt"), ("whatever", "list")]:
+        plugin.config["acoustid"] = value
+        assert plugin.acoustid_mode() == mode, value
