@@ -321,6 +321,20 @@ class LookupFailed(Exception):
     """A MusicBrainz request failed: the answer is unknown - never treat that as "no original" (would delete data)."""
 
 
+def is_not_found(exc: BaseException) -> bool:
+    """Did MusicBrainz answer 404 Not Found (beets' HTTPNotFoundError, or an HTTPError with status 404)? A network
+    error, a timeout or any other status is never "not found"."""
+    try:
+        from beetsplug._utils.requests import HTTPNotFoundError
+
+        if isinstance(exc, HTTPNotFoundError):
+            return True
+    except ImportError:  # pragma: no cover - beets internals moved
+        pass
+    response = getattr(exc, "response", None)
+    return getattr(response, "status_code", None) == 404
+
+
 class AdoptionUnknown(LookupFailed):
     """The AcoustID adoption step could not decide (AcoustID or a MusicBrainz request in that step failed, a release
     status cannot be told, an unexpected error). MusicBrainz has already answered "no relationship": only a value
@@ -334,7 +348,7 @@ ACOUSTID_TIMEOUT = 10.0
 ACOUSTID_BATCH = 10  # recording ids per request
 ACOUSTID_MAX_FAILURES = 3  # failed requests after which AcoustID is not asked again in this run
 ACOUSTID_MAX_CANDIDATES = 10  # --candidates: earlier recordings compared per track (evidence only)
-ACOUSTID_MAX_POOL = 30  # adoption: more recordings of the same artist and title than this -> no decision
+ACOUSTID_MAX_POOL = 30  # adoption: more recordings of the same artists and base title than this -> no decision
 ACOUSTID_MODES = ("off", "list", "adopt")
 
 
@@ -405,7 +419,7 @@ class AcoustIDClient:
         # from the answer is a malformed answer - unknown, never "no AcoustID"
         found = {}
         for entry in data["mbids"]:
-            if isinstance(entry, dict) and entry.get("mbid") in chunk and isinstance(entry.get("tracks", []), list):
+            if isinstance(entry, dict) and entry.get("mbid") in chunk and isinstance(entry.get("tracks"), list):
                 found[entry["mbid"]] = frozenset(t["id"] for t in entry.get("tracks") or []
                                                  if isinstance(t, dict) and t.get("id"))
         if set(found) != set(chunk):
@@ -829,6 +843,23 @@ def full_title_key(title: str) -> str:
     return NON_WORD_RE.sub("", (title or "").casefold())
 
 
+def adoption_related(item, results) -> list[dict]:
+    """Every search result credited to exactly the track's artists with the same base title (`title_key`) - whatever
+    its year, title notes or disambiguation. All of them are compared by AcoustID: one that shares an AcoustID with the
+    track but is another version (a re-recording, a remaster, a live take) is conflicting evidence."""
+    artists = artist_ids(item)
+    key = title_key(item.get("title") or "")
+    if not artists or not key:
+        return []
+    found, seen = [], {item.get("mb_trackid")}
+    for rec in results or []:
+        if rec.get("id") and rec["id"] not in seen and credited_ids(rec) == artists \
+                and title_key(rec.get("title") or "") == key:
+            seen.add(rec["id"])
+            found.append(rec)
+    return found
+
+
 def adoption_pool(item, results) -> list[dict]:
     """Search results that may be adopted from: recordings credited to exactly the track's artists, with the same
     title (also the notes in brackets), no music video, first released at least one calendar year earlier. Earliest
@@ -864,13 +895,15 @@ def same_length(item, rec: dict) -> bool:
 ADOPT, NO, UNKNOWN = "adopt", "no", "unknown"
 
 
-def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, official) -> tuple[str, str | None, str]:
+def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, official,
+                    related: list[dict] | tuple = ()) -> tuple[str, str | None, str]:
     """Is an earlier recording's date adopted for a doubtful track? → ("adopt", recording id, date), ("no", None,
     reason) or ("unknown", None, reason) - unknown keeps what is stored, "no" removes it.
 
     Two independent signals are required - the same audio (a shared AcoustID track id) AND the same song by name
     (exactly the same artists and title, `adoption_pool`) - plus, for every recording sharing an AcoustID with the
-    track (any other outcome is conflicting evidence: nothing is adopted):
+    track - in the pool and in `related` (all recordings of the same artists and base title, any year or title notes,
+    see adoption_related) - any other outcome is conflicting evidence, nothing is adopted:
     * the same normalised disambiguation and exactly the same version words as the track (no live, demo, remaster,
       "1962 recording", "new recording", ... beyond them; a single mis-submitted AcoustID can link a re-recording);
     and for the recording adopted from:
@@ -887,7 +920,11 @@ def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, offi
         return NO, None, "no earlier recording shares an AcoustID"
     own_words = words(DIFFERENT_VERSION_RE, f"{item.get('title') or ''} {own_rec.get('disambiguation') or ''}")
     own_disambiguation = normalised(own_rec.get("disambiguation"))
-    for rec in shared:
+    pool_ids = {rec["id"] for rec in shared}
+    others_sharing = [rec for rec in related
+                      if rec.get("id") not in pool_ids and rec.get("id") != item.get("mb_trackid")
+                      and own_ids & (acoustids.get(rec["id"]) or frozenset())]
+    for rec in [*shared, *others_sharing]:
         if (normalised(rec.get("disambiguation")) != own_disambiguation or own_words
                 != words(DIFFERENT_VERSION_RE, f"{rec.get('title') or ''} {rec.get('disambiguation') or ''}")):
             return NO, None, "another version shares the AcoustID"
@@ -1138,8 +1175,9 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         `adoption_choice`; else {}. MusicBrainz' own date field stays untouched.
 
         Costs (adopt only, suspect tracks only): the track's recording lookup (cached from follow_versions), one
-        MusicBrainz search, a lookup of a stored source the search did not return, AcoustID requests (10 recordings
-        each), one release browse (up to 3 pages) per candidate sharing an AcoustID with the same length. Raises
+        MusicBrainz search, a lookup of a stored source the search did not return, AcoustID requests for every
+        recording of the same artists and base title (10 ids each, at most ACOUSTID_MAX_POOL recordings), one release
+        browse (up to 3 pages) per earlier candidate sharing an AcoustID with the same length. Raises
         AdoptionUnknown (or LookupFailed) when an answer is unknown - an unreachable server never removes an adopted
         date; a definite "no" (AcoustID answered, the track no longer suspect, ...) removes it."""
         own = parse_date(item.get(DATE_FIELD))
@@ -1154,28 +1192,36 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         results = list(self._search(item, strict=True) or [])
         stored = item.get(ORIG_ID_FIELD) if item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE else None
         if stored and stored not in {rec.get("id") for rec in results}:
-            results.append(self._credited_recording(stored))  # never drop a value only because a search missed it
-        pool = adoption_pool(item, results)
-        if len(pool) > ACOUSTID_MAX_POOL:
-            raise AdoptionUnknown(f"{len(pool)} earlier recordings with the same title - not decided")
+            source = self._credited_recording(stored)  # never drop a value only because a search missed it
+            if source is not None:  # None: deleted at MusicBrainz - a definite answer
+                results.append(source)
+        related = adoption_related(item, results)
+        if len(related) > ACOUSTID_MAX_POOL:
+            raise AdoptionUnknown(f"{len(related)} recordings with the same title - not decided")
+        pool = adoption_pool(item, related)
         if not pool:
             return {}
-        acoustids = self._acoustid_client().tracks([item.get("mb_trackid"), *(rec["id"] for rec in pool)])
+        acoustids = self._acoustid_client().tracks([item.get("mb_trackid"), *(rec["id"] for rec in related)])
         if acoustids is None:
             raise AdoptionUnknown("AcoustID")
-        verdict, rid, info = adoption_choice(item, own_rec, pool, acoustids, self._official)
+        verdict, rid, info = adoption_choice(item, own_rec, pool, acoustids, self._official, related)
         if verdict == UNKNOWN:
             raise AdoptionUnknown(info)
         if verdict != ADOPT:
             return {}
         return {ORIG_DATE_FIELD: info, ORIG_ID_FIELD: rid, ORIG_SOURCE_FIELD: ACOUSTID_SOURCE}
 
-    def _credited_recording(self, recording_id: str) -> dict:
-        """A recording with its artist credits (to check a stored adoption source the search did not return)."""
+    def _credited_recording(self, recording_id: str) -> dict | None:
+        """A recording with its artist credits (to check a stored adoption source the search did not return). A
+        recording merged into another one comes back with that one's id (MusicBrainz answers for the merge target);
+        None when MusicBrainz answers 404 (deleted) - a definite answer. Any other failure raises LookupFailed."""
         if recording_id not in self._credited:
             try:
                 rec = self._mb().get_recording(recording_id, includes=["artist-credits"])
             except Exception as exc:  # noqa: BLE001
+                if is_not_found(exc):
+                    self._credited[recording_id] = None
+                    return None
                 self._log.warning("firstreleasedate: recording {0} not available: {1}", recording_id, exc)
                 raise LookupFailed(recording_id) from exc
             self._credited[recording_id] = {**rec, "id": rec.get("id") or recording_id}

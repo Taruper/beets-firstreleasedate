@@ -1820,3 +1820,76 @@ def test_mbsync_leaves_relationship_originals_alone_when_not_suspect(lib):
     lib.add_album([item])
     mbsync(item, TrackInfo(title="t", track_id="r", release_track_id="rt", **{fr.DATE_FIELD: "2007"}))
     assert item[fr.ORIG_DATE_FIELD] == "1980"
+
+
+# second review (regression tests ported from the reviewer's scratch tests)
+
+@pytest.mark.parametrize("rerec", [
+    search_rec("rerec", "1998", "Song (1998 re-recording)", 200000, ("a",)),  # notes in the title
+    search_rec("rerec", "2005", "Song", 200000, ("a",), disambiguation="re-recording"),  # same year as the track
+], ids=["title-notes", "same-year"])
+def test_rerecording_outside_the_pool_is_conflicting_evidence(rerec):
+    # T (2005 compilation) shares an AcoustID with the 1975 original AND with a re-recording that is not in the pool
+    # (other title notes, or not earlier): one of the links is wrong - nothing is adopted
+    def run(links):
+        api = FakeAPI(searches={"Song": [search_rec("orig", "1975", "Song", 201000, ("a",)), dict(rerec)]},
+                      releases={"orig": [release("lp", "Official", "1975")]},
+                      recordings={"T": {"title": "Song", "first_release_date": "2005"}})
+        plugin = plugin_with(api, acoustid=acoustid_server(links), acoustid_mode="adopt", follow_versions="no")
+        item = BeetsItem(title="Song", mb_trackid="T", mb_artistid="a", length=200.0, comp=True,
+                         data_source="MusicBrainz")
+        plugin.imported(None, Task([item], [TrackInfo(title="Song", **{fr.DATE_FIELD: "2005", fr.SUSPECT_FIELD: 1})]))
+        return item.get(fr.ORIG_DATE_FIELD), item.get(fr.ORIG_SOURCE_FIELD)
+
+    assert run({"T": ["fp"], "orig": ["fp", "orig-audio"], "rerec": ["fp"]}) == (None, None)
+    assert run({"T": ["fp"], "orig": ["fp", "orig-audio"], "rerec": ["other"]}) == ("1975", "acoustid")
+
+
+def test_related_recordings_are_capped():
+    api = heptones_api()
+    api.searches[YGB] += [search_rec(f"r{i}", "2030", f"{YGB} (take {i})", 154000, (HEPTONES,))
+                          for i in range(fr.ACOUSTID_MAX_POOL)]
+    plugin = plugin_with(api, acoustid_mode="adopt", follow_versions="no")
+    with pytest.raises(fr.AdoptionUnknown):  # over the cap: unknown, never adopted
+        plugin.original_fields(adopt_item())
+
+
+def test_acoustid_entry_without_tracks_is_malformed():
+    server = acoustid_server({}, answer={"status": "ok", "mbids": [{"mbid": "a"}]})
+    assert fr.AcoustIDClient(ListLog(), get=server, interval=0).tracks(["a"]) is None
+
+
+def not_found():
+    from beetsplug._utils.requests import HTTPNotFoundError
+
+    return HTTPNotFoundError(response=FakeResponse(404))
+
+
+@pytest.mark.parametrize("error, expected", [(not_found, {}), (lambda: OSError("timed out"), "unknown")],
+                         ids=["404", "network"])
+def test_a_deleted_stored_source_is_a_definite_answer(error, expected):
+    class Gone(FakeAPI):
+        def get_recording(self, rid, includes=None):
+            if rid == HEPTONES_1995:
+                raise error()
+            return super().get_recording(rid, includes)
+
+    api = heptones_api(search=False)  # the search does not return the stored source either
+    api.__class__ = Gone
+    plugin = plugin_with(api, acoustid=acoustid_server(HEPTONES_ACOUSTIDS), acoustid_mode="adopt",
+                         follow_versions="no")
+    if expected == "unknown":
+        with pytest.raises(fr.AdoptionUnknown):
+            plugin.original_fields(adopt_item(**ADOPTED))
+    else:
+        assert plugin.original_fields(adopt_item(**ADOPTED)) == expected  # removed: MusicBrainz says it is gone
+
+
+def test_a_merged_stored_source_is_followed():
+    api = heptones_api(search=False)
+    merged = {**heptones_1995_rec(), "id": "merge-target"}
+    api.recordings[HEPTONES_1995] = merged  # MusicBrainz answers the old id with the merge target
+    api.releases["merge-target"] = api.releases[HEPTONES_1995]
+    links = {HEPTONES_2025: [HEPTONES_FP], "merge-target": [HEPTONES_FP]}
+    plugin = plugin_with(api, acoustid=acoustid_server(links), acoustid_mode="adopt", follow_versions="no")
+    assert plugin.original_fields(adopt_item(**ADOPTED)) == {**ADOPTED, fr.ORIG_ID_FIELD: "merge-target"}
