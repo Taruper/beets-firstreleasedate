@@ -110,7 +110,8 @@ def test_candidates_need_same_title_earlier_date_and_similar_length():
     ]
     for rec in results:
         rec.setdefault("artist_credit", [{"artist": {"id": "madonna"}}])
-    assert fr.candidates(item, results) == [("orig", "1984-11-12", 1, ""), ("nolen", "1985", None, "")]
+    found = [c[:4] for c in fr.candidates(item, results)]
+    assert found == [("orig", "1984-11-12", 1, ""), ("nolen", "1985", None, "")]
 
 
 def test_case_of_follows_the_musicbrainz_rules():
@@ -226,9 +227,10 @@ class FakeAPI:
 def plugin_with(api=None, **config):
     """There is only one plugin instance (beets registers its tag fields globally); configured afresh per test."""
     plugin = the_plugin()
-    for key, value in {"follow_versions": "compilations", "max_work_recordings": 200, **config}.items():
+    for key, value in {"follow_versions": "compilations", "max_work_recordings": 200, "acoustid": "list",
+                       **config}.items():
         plugin.config[key] = value
-    plugin._lookups, plugin._works = {}, {}
+    plugin._lookups, plugin._works, plugin._release_lists = {}, {}, {}
     for replaced in ("_lookup", "wants_versions", "_mb"):  # replaced by an earlier test
         plugin.__dict__.pop(replaced, None)
     plugin._api = api or FakeAPI()
@@ -373,7 +375,8 @@ def suspect_item(**extra):
 
 
 def test_work_candidates_only_same_artist_same_kind_of_performance():
-    assert fr.work_candidates(suspect_item(), WORK, "w1") == [("orig", "1975-03", 2, "Song (single version)")]
+    assert [c[:4] for c in fr.work_candidates(suspect_item(), WORK, "w1")] == [
+        ("orig", "1975-03", 2, "Song (single version)")]
 
 
 def test_work_candidates_accept_the_same_kind_when_the_track_is_one_too():
@@ -924,3 +927,118 @@ def test_worklist_lists_isrc_year_for_every_track_without_requests(lib, capsys):
     assert "https://musicbrainz.org/isrc/SEAYD7415011" in out and "SEAYD9200001" not in out
     assert "not a release date" in out
     assert lib.get_item(item.id)[fr.DATE_FIELD] == "1992"  # read-only
+
+
+# --- 0.3.0 -----------------------------------------------------------------------------------------------------------
+# Cases from a real library (2026-11-29, 37 compilation tracks with a later year): MusicBrainz ids as found there.
+
+def search_rec(rid, date, title="Song", length=200000, artists=("artist",), disambiguation="", video=False):
+    return {"id": rid, "title": title, "first_release_date": date, "length": length, "video": video,
+            "disambiguation": disambiguation, "artist_credit": [{"artist": {"id": a}} for a in artists]}
+
+
+# detection gap a: version words in the title count for "remix/edit/remaster without a link"
+
+@pytest.mark.parametrize("title, disambiguation, unlinked", [
+    ("America (2020 remastered)", "", True),  # Dusty Kid, 2020 compilation
+    ("Rock Me Amadeus (The Gold mix - rough)", "", True),  # Falco, Stranger Things 4
+    ("Hold the Line - Radio Edit", "", True),
+    ("Song", "2007 remix", True),
+    ("Mix It Up", "", False),  # a song name, no version note
+    ("Remix to Ignition", "", False),
+    ("Song (live)", "", False),
+    ("Song (demo)", "", False),
+])
+def test_version_words_in_the_title_flag_unlinked_versions(title, disambiguation, unlinked):
+    plugin = plugin_with(FakeAPI(recordings={"rec": {"title": title, "disambiguation": disambiguation,
+                                                      "first_release_date": "2020"}}), follow_versions="all")
+    expected = {fr.UNLINKED_FIELD: 1} if unlinked else {}
+    assert plugin.original_fields({"mb_trackid": "rec", "title": title, fr.DATE_FIELD: "2020"}) == expected
+
+
+def test_title_version_part_ignores_the_base_title():
+    assert fr.title_version_part("America (2020 remastered)") == "(2020 remastered)"
+    assert fr.title_version_part("Mix It Up") == ""
+    assert "Radio Edit" in fr.title_version_part("Hold the Line - Radio Edit")
+
+
+# detection gap b: a candidate of the same kind comes before "a version of its own"
+
+def test_same_kind_candidate_beats_own_version_class():
+    # Dusty Kid "Nemur (Walls of Guitars) (acoustic)" 2020: the identical acoustic recording 4071ed58 came out 2010
+    item = Item(title="Nemur (Walls of Guitars) (acoustic)", mb_trackid="own", mb_artistid="dk", length=300.0,
+                **{fr.DATE_FIELD: "2020-03-27"})
+    results = [search_rec("4071ed58", "2010-11-08", title="Nemur (Walls of Guitars acoustic)", length=300000,
+                          artists=("dk",)),
+               search_rec("7e352d2b", "2009-04-21", title="Nemur (Walls of Guitars)", length=301000,
+                          artists=("dk",))]
+    found = fr.candidates(item, results)
+    assert {c.id: c.label for c in found}["4071ed58"] == "Nemur (Walls of Guitars acoustic)"
+    assert fr.evidence_class(item, {}, [], found, False) == "B1"
+    # the electric recording (2009, ±1 s) alone is another kind of performance: no evidence for this one
+    assert fr.evidence_class(item, {}, [], [c for c in found if c.id == "7e352d2b"], False) == "C"
+
+
+def test_other_kind_candidate_still_gives_own_version_class():
+    item = Item(title="Song (acoustic)", **{fr.DATE_FIELD: "2019"})
+    assert fr.evidence_class(item, {}, [], [fr.Candidate("x", "1985", 0, "", "Song ")], False) == "C"
+    assert fr.evidence_class(item, {}, [], [fr.Candidate("x", "1985", 0, "", "Song (live acoustic)")], False) == "C"
+    remix = Item(title="Song", **{fr.DATE_FIELD: "2019"})
+    assert fr.evidence_class(remix, {"disambiguation": "2007 remix"}, [], [], False) == "C"
+
+
+# detection gap c: B1 ignores candidates whose date only comes from a Bootleg/Promotion/Pseudo-Release
+
+def test_b1_ignores_candidates_dated_only_by_a_bootleg():
+    item = Item(title="La La 69", **{fr.DATE_FIELD: "2025"})
+    found = [fr.Candidate("21e57a34", "2008", 2, "")]  # Calvin Marshall, "Studio One Archives" (Bootleg)
+    assert fr.evidence_class(item, {}, [], found, False) == "B1"
+    assert fr.evidence_class(item, {}, [], found, False, not_for_b1={"21e57a34"}) == "B2"
+
+
+def soul_jamaica_track(lib, title="La La 69", rid="own", **extra):
+    item = BeetsItem(title=title, artist="Calvin Marshall", album="Soul Jamaica", mb_trackid=rid, mb_artistid="cm",
+                     length=180.0, comp=True, data_source="MusicBrainz", path=b"/x.flac")
+    item.update({fr.DATE_FIELD: "2025", fr.SUSPECT_FIELD: 1, **extra})
+    lib.add_album([item])
+    return item
+
+
+def test_worklist_downgrades_a_bootleg_only_candidate(lib, capsys):
+    soul_jamaica_track(lib)
+    api = FakeAPI(searches={"La La 69": [search_rec("21e57a34", "2008", title="La La 69", length=178000,
+                                                    artists=("cm",))]},
+                  releases={"21e57a34": [release("soa", "Bootleg", "2008")]})
+    totals = plugin_with(api, acoustid="off").worklist(lib, [])
+    assert totals["B1"] == 0 and totals["B2"] == 1
+    assert "[B2]" not in capsys.readouterr().out  # weak hints only with --all
+    plugin_with(api, acoustid="off").worklist(lib, [], show_all=True)
+    out = capsys.readouterr().out
+    assert "[B2]" in out and "date only from a Bootleg/Promotion/Pseudo-Release" in out
+
+
+def test_worklist_keeps_b1_for_an_official_candidate(lib, capsys):
+    soul_jamaica_track(lib, title="Can't You See")
+    api = FakeAPI(searches={"Can't You See": [search_rec("d6f65017", "1996-03-19", title="Can't You See",
+                                                         length=179000, artists=("cm",))]},
+                  releases={"d6f65017": [release("toughest", "Official", "1996-03-19")]})
+    assert plugin_with(api, acoustid="off").worklist(lib, [])["B1"] == 1
+    assert "[B1]" in capsys.readouterr().out
+    assert ("release", "d6f65017", 0) in api.calls
+
+
+def test_status_checks_per_track_are_capped():
+    item = Item(**{fr.DATE_FIELD: "2025"})
+    found = [fr.Candidate(f"c{i}", "2000", 1, "") for i in range(8)]
+    api = FakeAPI()
+    doubtful, unchecked = plugin_with(api)._not_for_b1(item, found)
+    assert doubtful == set() and unchecked == {"c5", "c6", "c7"}
+    assert len(api.calls) == fr.MAX_STATUS_CHECKS
+
+
+def test_official_first_release():
+    assert fr.official_first_release("2011-10-14", [release("mixtape", "Official", "2011-10-14")]) is True
+    assert fr.official_first_release("2011", [release("boot", "Bootleg", "2011"),
+                                              release("lp", "Official", "2022")]) is False
+    assert fr.official_first_release("2011", [release("lp", "Official", "2022")]) is None  # not explained
+    assert fr.official_first_release("2011", None) is None  # too many releases to tell

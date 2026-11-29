@@ -84,7 +84,7 @@ import datetime
 import re
 import time
 from collections import defaultdict
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 from beets import metadata_plugins, ui
 from beets.dbcore import types
@@ -120,8 +120,9 @@ SOURCE_LINKS = {("remix", "forward"), ("edit", "forward"), ("remaster", "forward
 # after the merge the recording's own first release date is right.
 DUPLICATE_LINKS = {("remaster", "forward"), ("first track release", "backward")}
 MAX_HOPS = 3
-# disambiguation of a version of the same performance ("2007 remix", "radio edit", "2011 remaster", "single mix");
-# deliberately not "live", "re-recorded", "version" alone (often a different performance)
+# disambiguation or title notes of a version of the same performance ("2007 remix", "radio edit", "2011 remaster",
+# "single mix", "(2020 remastered)"); deliberately not "live", "re-recorded", "version" alone (often a different
+# performance)
 VERSION_WORDS_RE = re.compile(r"\b(remix|remixed|remaster|remastered|edit|mix)\b", re.IGNORECASE)
 DATE_RE = re.compile(r"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$")
 FIRST_RECORDINGS = 1877  # Phonograph – earlier is impossible
@@ -354,6 +355,37 @@ def is_compilation(item) -> bool:
 
 BRACKETS_RE = re.compile(r"\s*[\(\[][^\)\]]*[\)\]]")
 NON_WORD_RE = re.compile(r"[^\w]+")
+
+
+def title_version_part(title: str) -> str:
+    """The version notes of a title - its brackets and what follows " - ": 'America (2020 remastered)' →
+    '(2020 remastered)'. The base title itself never counts ("Mix It Up", "Remix to Ignition" are song names)."""
+    title = title or ""
+    parts = [part.strip() for part in BRACKETS_RE.findall(title)]
+    if " - " in title:
+        parts.append(title.split(" - ", 1)[1])
+    return " ".join(parts)
+
+
+def words(pattern: re.Pattern, text: str) -> frozenset[str]:
+    """Version words of `pattern` found in `text`, lower case, without spaces/hyphens/apostrophes ("Re-Recorded" and
+    "rerecorded" are the same word)."""
+    return frozenset(re.sub(r"[\s'’-]", "", m.group(0).lower()) for m in pattern.finditer(text or ""))
+
+
+class Candidate(NamedTuple):
+    """An earlier recording that may be the same as the track's: MusicBrainz id, first release date, length
+    difference in seconds (None = unknown), label to print, and title + disambiguation (for version words)."""
+
+    id: str
+    date: str
+    diff: int | None
+    label: str
+    text: str = ""
+
+
+def candidate_text(candidate) -> str:
+    return candidate[4] if len(candidate) > 4 else ""
 LENGTH_TOLERANCE = 5  # seconds – remasters/edits of the same recording differ by a second or two
 VERSION_LENGTH_TOLERANCE = 15  # a remix may be a little longer or shorter than its source
 # a different performance or product – never a merge target (MusicBrainz Style/Recording: "different performances …
@@ -370,7 +402,8 @@ OTHER_PERFORMANCE_ATTRIBUTES = {"live", "cover", "partial", "instrumental", "med
 # console output stays ASCII apart from "±" (Windows consoles show an en dash or an ellipsis as "?")
 EVIDENCE_LABELS = {
     "A": "same ISRC as a recording from an earlier year - almost certainly the same recording, entered twice",
-    "B1": "same artist and title, length ±2 s, earlier year - possibly the same recording, check",
+    "B1": "same artist and title, length ±2 s, earlier year, not only from a Bootleg/Promotion/Pseudo-Release - "
+          "possibly the same recording, check",
     "W": "same artist, same work, earlier year, length ±5 s, neither live nor cover according to MusicBrainz - "
          "possibly the same recording, check",
     "B2": "same artist and title, earlier year, length ±3-5 s or unknown - weak hint",
@@ -389,18 +422,30 @@ OWN_VERSION_RE = re.compile(r"\b(live|remix|remixed|mix|version|edit|cover|re-?r
 
 
 def evidence_class(item, rec: dict, isrc_hits: list[dict], found: list, unlinked: bool,
-                   work_hits: list | tuple = ()) -> str:
-    """How strong is the evidence that an earlier version of this recording exists at MusicBrainz?"""
+                   work_hits: list | tuple = (), acoustid_hits: list | tuple = (),
+                   not_for_b1: set | frozenset = frozenset()) -> str:
+    """How strong is the evidence that an earlier version of this recording exists at MusicBrainz?
+
+    `acoustid_hits`: [(candidate, shared AcoustID track ids)] - earlier recordings sharing an AcoustID with the track.
+    `not_for_b1`: candidate ids that must not make a B1 - their date only comes from a Bootleg/Promotion/Pseudo-Release
+    (or their status could not be checked); they still count as weak hints (B2)."""
     own = year_of(item.get(DATE_FIELD))
     if unlinked:
         return "V"
     if own and any(0 < year_of(h.get("first_release_date")) < own for h in isrc_hits):
         return "A"
-    if OWN_VERSION_RE.search(f"{item.title} {rec.get('disambiguation') or ''}"):
-        return "C"
+    if own and any(0 < year_of(hit[0][1]) < own for hit in acoustid_hits):
+        return "F"
     earlier = [c for c in found if own and 0 < year_of(c[1]) < own]
-    if any(c[2] is not None and c[2] <= 2 for c in earlier):
+    close = [c for c in earlier if c[2] is not None and c[2] <= 2 and c[0] not in not_for_b1]
+    own_kind = words(OWN_VERSION_RE, f"{item.get('title') or ''} {rec.get('disambiguation') or ''}")
+    if own_kind:
+        # a version of its own ("acoustic", "mix", "live"): only a candidate of exactly the same kind is evidence
+        close = [c for c in close if words(OWN_VERSION_RE, candidate_text(c)) == own_kind]
+    if close:
         return "B1"
+    if own_kind:
+        return "C"
     if any(own and 0 < year_of(c[1]) < own for c in work_hits):
         return "W"
     if earlier:
@@ -426,6 +471,13 @@ def case_of(unlinked: bool, disambiguation: str) -> tuple[str, str]:
             "check a merge, ONLY if identical (AcoustID, length ±5 s, no re-recording, no other mix)")
 
 
+def version_notes(recording: dict, item=None) -> str:
+    """Where a recording states that it is a version: its disambiguation and the notes in its title ("America (2020
+    remastered)", "Rock Me Amadeus (The Gold mix - rough)") - the track's title when the lookup has none."""
+    title = recording.get("title") or (item.get("title") if item is not None else "") or ""
+    return f"{title_version_part(title)} {recording.get('disambiguation') or ''}".strip()
+
+
 def base_title(title: str) -> str:
     """'Cold as Ice (2008 Remaster)' → 'Cold as Ice' – what to search for."""
     return BRACKETS_RE.sub("", title or "").split(" - ")[0].strip() or (title or "")
@@ -448,9 +500,10 @@ def credited_ids(rec: dict) -> set[str]:
     return {c.get("artist", {}).get("id") for c in rec.get("artist_credit") or [] if isinstance(c, dict)} - {None}
 
 
-def candidates(item, results, tolerance: int = LENGTH_TOLERANCE) -> list[tuple[str, str, int | None, str]]:
-    """MusicBrainz search results → earlier recordings of the same song:
-    [(recording id, date, length diff s, disambiguation)] – other performances (live, demo, …) left out."""
+def candidates(item, results, tolerance: int | None = LENGTH_TOLERANCE) -> list[Candidate]:
+    """MusicBrainz search results → earlier recordings of the same song: [Candidate(recording id, date, length diff s,
+    label, title + disambiguation)] – other performances (live, demo, …) left out. `tolerance` None: any length
+    (AcoustID evidence - trimmed re-releases differ by half a minute)."""
     own = parse_date(item.get(DATE_FIELD))
     own_kind = {m.lower() for m in OTHER_PERFORMANCE_RE.findall(item.title or "")}
     artists = artist_ids(item)
@@ -473,9 +526,14 @@ def candidates(item, results, tolerance: int = LENGTH_TOLERANCE) -> list[tuple[s
         diff = None
         if rec.get("length") and item.length:
             diff = round(abs(rec["length"] / 1000 - item.length))
-            if diff > tolerance:
+            if tolerance is not None and diff > tolerance:
                 continue
-        found.append((rec["id"], rec["first_release_date"], diff, rec.get("disambiguation") or ""))
+        disambiguation = rec.get("disambiguation") or ""
+        label = disambiguation
+        if (rec.get("title") or "") != (item.title or ""):  # same base title, other notes: show them
+            label = rec.get("title", "") + (f" ({disambiguation})" if disambiguation else "")
+        found.append(Candidate(rec["id"], rec["first_release_date"], diff, label,
+                               f"{rec.get('title') or ''} {disambiguation}"))
     return sorted(found, key=lambda c: (c[2] is None, parse_date(c[1])))
 
 
@@ -486,8 +544,7 @@ def work_attributes(rec: dict, work_id: str) -> set[str]:
             for a in rel.get("attributes") or []}
 
 
-def work_candidates(item, recordings, work_id: str,
-                    tolerance: int = LENGTH_TOLERANCE) -> list[tuple[str, str, int | None, str]]:
+def work_candidates(item, recordings, work_id: str, tolerance: int = LENGTH_TOLERANCE) -> list[Candidate]:
     """Recordings of the track's work (MusicBrainz browse with artist credits and work links) → earlier recordings
     that may be the same recording, not merged yet: [(recording id, date, length diff s, title / disambiguation)].
 
@@ -524,7 +581,8 @@ def work_candidates(item, recordings, work_id: str,
         label = rec.get("title") or ""
         if rec.get("disambiguation"):
             label += f" ({rec['disambiguation']})"
-        found.append((rec["id"], rec["first_release_date"], diff, label))
+        found.append(Candidate(rec["id"], rec["first_release_date"], diff, label,
+                               f"{rec.get('title') or ''} {rec.get('disambiguation') or ''}"))
     return sorted(found, key=lambda c: (c[2] is None, parse_date(c[1])))
 
 
@@ -532,6 +590,7 @@ def work_candidates(item, recordings, work_id: str,
 # "Cancelled" is left out there (musicbrainz-server, MBS-12800)
 DOUBTFUL_STATUSES = {"bootleg", "promotion", "pseudo-release"}
 NOT_COUNTED_STATUSES = {"cancelled"}
+MAX_STATUS_CHECKS = 5  # --candidates: release browses per track to check B1/F candidates
 
 
 def _sort_key(date: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -546,23 +605,47 @@ def release_date(release: dict) -> tuple[int, int, int] | None:
     return min(dates, key=_sort_key) if dates else None
 
 
-def status_hint(first_release_date, releases: list[dict]) -> tuple[list[dict], str | None] | None:
-    """Does the recording's first release date only come from Bootleg / Promotion / Pseudo-Release releases?
-    → (those earliest releases, earliest date of the other releases or None); None when not, or when the releases
-    given do not explain the date (incomplete list, data changed since)."""
+def _status(release: dict) -> str:
+    return str(release.get("status") or "").lower()
+
+
+def _dated(releases: list[dict]) -> list[tuple[tuple[int, int, int], dict]]:
+    return [(d, r) for r in releases or [] if (d := release_date(r)) and _status(r) not in NOT_COUNTED_STATUSES]
+
+
+def earliest_releases(first_release_date, releases: list[dict]) -> list[dict] | None:
+    """The releases a recording's first release date comes from (the earliest ones as MusicBrainz counts them); None
+    when the releases given do not explain the date (incomplete list, data changed since)."""
     first = parse_date(first_release_date)
-    dated = [(d, r) for r in releases
-             if (d := release_date(r)) and str(r.get("status") or "").lower() not in NOT_COUNTED_STATUSES]
+    dated = _dated(releases)
     if not first or not dated:
         return None
     best = min(_sort_key(d) for d, _ in dated)
     if best != _sort_key(first):
         return None
-    earliest = [r for d, r in dated if _sort_key(d) == best]
-    if not all(str(r.get("status") or "").lower() in DOUBTFUL_STATUSES for r in earliest):
+    return [r for d, r in dated if _sort_key(d) == best]
+
+
+def status_hint(first_release_date, releases: list[dict]) -> tuple[list[dict], str | None] | None:
+    """Does the recording's first release date only come from Bootleg / Promotion / Pseudo-Release releases?
+    → (those earliest releases, earliest date of the other releases or None); None when not, or when the releases
+    given do not explain the date (incomplete list, data changed since)."""
+    earliest = earliest_releases(first_release_date, releases)
+    if not earliest or not all(_status(r) in DOUBTFUL_STATUSES for r in earliest):
         return None
-    others = [d for d, r in dated if str(r.get("status") or "").lower() not in DOUBTFUL_STATUSES]
+    others = [d for d, r in _dated(releases) if _status(r) not in DOUBTFUL_STATUSES]
     return earliest, format_date(min(others, key=_sort_key)) if others else None
+
+
+def official_first_release(first_release_date, releases: list[dict] | None) -> bool | None:
+    """Does the recording's first release date come from an Official release? True / False; None when that cannot be
+    told (no or too many releases read, releases that do not explain the date)."""
+    if releases is None:
+        return None
+    earliest = earliest_releases(first_release_date, releases)
+    if earliest is None:
+        return None
+    return any(_status(r) == "official" for r in earliest)
 
 
 def needs_status_check(item) -> bool:
@@ -602,6 +685,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             self.template_fields[year_field] = lambda item, field=date_field: year_of(item.get(field))
         self._lookups: dict[str, dict] = {}
         self._works: dict[str, tuple[list[dict], int]] = {}
+        self._release_lists: dict[tuple[str, int], list[dict] | None] = {}
         # beets' re-import (`import -L`, same path again) copies the old flexible fields back after the new match
         # was applied; values this plugin decides on must come from the new match instead (removals are re-applied
         # in the import stage below, because beets only skips copying a field that has a new, non-empty value)
@@ -717,8 +801,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         if not found:
             own = strict(item.get("mb_trackid"))
             # a recording linked as identical ("first track release") has its link – class M, not "unlinked"
-            if (VERSION_WORDS_RE.search(own.get("disambiguation") or "") and not derived_from(own)
-                    and not duplicates_of(own)):
+            if VERSION_WORDS_RE.search(version_notes(own, item)) and not derived_from(own) and not duplicates_of(own):
                 return {UNLINKED_FIELD: 1}
             return {}
         rid, date = found
@@ -1019,19 +1102,42 @@ class FirstReleaseDatePlugin(BeetsPlugin):
     def _releases(self, recording_id: str, pages: int = 3) -> list[dict] | None:
         """All releases of a recording with status and dates (browse, 100 per request); None if the recording has
         more releases than `pages` requests read - a hint must never rest on half the data. Raises LookupFailed
-        when a request failed."""
+        when a request failed; only complete answers (and "too many") are cached for the run."""
+        cache = self._release_lists
+        if (recording_id, pages) in cache:
+            return cache[recording_id, pages]
         releases: list[dict] = []
+        result = None
         try:
             for _ in range(pages):
                 page = self._mb()._get_resource("release", recording=recording_id, limit=100, offset=len(releases))
                 batch = page.get("releases") or []
                 releases += batch
                 if not batch or len(releases) >= int(page.get("release_count") or 0):
-                    return releases
+                    result = releases
+                    break
         except Exception as exc:  # noqa: BLE001
             self._log.warning("firstreleasedate: releases of {0} not available: {1}", recording_id, exc)
             raise LookupFailed(recording_id) from exc
-        return None
+        cache[recording_id, pages] = result
+        return result
+
+    def _not_for_b1(self, item, found: list, extra: list = ()) -> tuple[set[str], set[str]]:
+        """Status check of the candidates that would make a B1 (earlier year, length ±2 s) and of `extra` ones:
+        (ids whose date only comes from a Bootleg/Promotion/Pseudo-Release, ids not checked because of the cap).
+        Both never make a B1. Raises LookupFailed when a request failed."""
+        own = year_of(item.get(DATE_FIELD))
+        check = [c for c in found if own and 0 < year_of(c.date) < own and c.diff is not None and c.diff <= 2]
+        check += [c for c in extra if c.id not in {x.id for x in check}]
+        doubtful, unchecked = set(), set()
+        for number, candidate in enumerate(check):
+            if number >= MAX_STATUS_CHECKS:
+                unchecked.add(candidate.id)
+                continue
+            releases = self._releases(candidate.id)
+            if releases is not None and status_hint(candidate.date, releases) is not None:
+                doubtful.add(candidate.id)
+        return doubtful, unchecked
 
     def worklist(self, lib, query, *, show_all: bool = False, check_status: bool = False) -> dict:
         """MusicBrainz work list, read-only - it never changes a field or a file:
@@ -1107,27 +1213,33 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 if total > len(recordings):
                     work_note = f"work has {total} recordings, only {len(recordings)} checked (max_work_recordings)"
             own = self._lookup(item.mb_trackid, strict=True) if unlinked else rec
+            doubtful, unchecked = self._not_for_b1(item, found)
         except LookupFailed:
             totals["failed"] += 1  # incomplete evidence: no class, the next run tries again
             return
-        klass = evidence_class(item, rec, isrc_hits, found, unlinked, work_hits)
+        klass = evidence_class(item, rec, isrc_hits, found, unlinked, work_hits, not_for_b1=doubtful | unchecked)
         totals[klass] += 1
         if klass not in LISTED and not (show_all and klass == "B2"):
             return
-        self._header(klass, item, *case_of(unlinked, own.get("disambiguation") or ""))
+        self._header(klass, item, *case_of(unlinked, version_notes(own, item)))
         for hit in isrc_hits[:3]:
             ui.print_(f"    same ISRC: {hit.get('first_release_date') or '?'}  "
                       f"https://musicbrainz.org/recording/{hit['id']}")
-        for rec_id, date, diff, disambiguation in found[:3]:
-            ui.print_(f"    candidate: {date}  https://musicbrainz.org/recording/{rec_id}"
-                      + (f"  (length ±{diff} s)" if diff is not None else "  (length unknown)")
-                      + (f"  [{disambiguation}]" if disambiguation else ""))
-        for rec_id, date, diff, label in work_hits[:3]:
-            ui.print_(f"    same work: {date}  https://musicbrainz.org/recording/{rec_id}"
-                      + (f"  (length ±{diff} s)" if diff is not None else "  (length unknown)")
-                      + (f"  [{label}]" if label else ""))
+        for candidate in found[:3]:
+            ui.print_(f"    candidate: {self._describe(candidate, doubtful)}")
+        for candidate in work_hits[:3]:
+            ui.print_(f"    same work: {self._describe(candidate, doubtful)}")
         if work_hits or work_note:
             ui.print_(f"    work: https://musicbrainz.org/work/{work_id}" + (f"  ({work_note})" if work_note else ""))
+
+    @staticmethod
+    def _describe(candidate, doubtful: set | frozenset = frozenset()) -> str:
+        """One candidate for the work list: date, link, length difference, label, status note."""
+        rec_id, date, diff, label = candidate[:4]
+        return (f"{date}  https://musicbrainz.org/recording/{rec_id}"
+                + (f"  (length ±{diff} s)" if diff is not None else "  (length unknown)")
+                + (f"  [{label}]" if label else "")
+                + ("  (date only from a Bootleg/Promotion/Pseudo-Release)" if rec_id in doubtful else ""))
 
     def _duplicate_links(self, item, totals: dict) -> None:
         try:
