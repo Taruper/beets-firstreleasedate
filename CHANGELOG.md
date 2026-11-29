@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
+### Added
+
+- Key-free AcoustID evidence: `--candidates` compares the AcoustID track ids of a doubtful track's recording with
+  those of earlier recordings of the same artist and title (any length) via one batched `track/list_by_mbid` request
+  (no API key, no fingerprinting). A shared AcoustID is shown as extra evidence with a link to the AcoustID track and
+  gives the new class `F` (merge when the lengths match, else add "edit of"). At most one request per second, answers
+  cached per run, 10 s timeout; any failure (timeout, HTTP 429/5xx, unexpected answer) means no AcoustID evidence,
+  warned once and never counted as a failed check.
+- New option `acoustid: list | adopt | off` (default `list`). `off` never asks AcoustID.
+- `acoustid: adopt` (opt-in): on import and `beet firstreleasedate`, a **suspect** track gets an earlier recording's
+  date as original when two independent signals agree - a shared AcoustID track id and the same song by name
+  (exactly the same artist MBIDs and title) - and the earlier recording has exactly the same version words, a date
+  from an Official release at least a calendar year earlier, and all qualifying recordings agree on the year. Stored
+  as `original_recording_first_release_date` + `mb_original_recordingid` with the new marker field
+  `original_recording_source = acoustid`; MusicBrainz' own date field is never changed, and a MusicBrainz
+  relationship always comes first. Recomputed on every refresh and re-import, kept when MusicBrainz or AcoustID cannot
+  be asked; `mbsync` drops it when the track is no longer suspect or matched with another recording. `--remove`
+  removes the marker too.
+- `--candidates`: class `FA` lists the tracks with a date adopted via AcoustID ("merge/link at MusicBrainz"), without
+  any request.
+- `beet firstreleasedate`: summary counter `adopted` (only shown when a date was adopted), and "adopted via AcoustID"
+  in the change line.
+
+### Changed
+
+- Version words in the notes of a recording's title ("America (2020 remastered)", "(The Gold mix - rough)", "- Radio
+  Edit") now flag a remix/edit/remaster without a link (`recording_version_unlinked`, class `V`), not only the
+  disambiguation. Words in the base title ("Mix It Up") never count.
+- `--candidates`: a track that is a version of its own ("acoustic", "mix", "live", ...) is checked for an earlier
+  candidate with exactly the same version words before it is counted as `C`; e.g. an identical acoustic recording
+  from an earlier year now gives `B1`.
+- `--candidates`: a candidate whose date only comes from a Bootleg, Promotion or Pseudo-Release no longer makes a
+  `B1`; it is downgraded to `B2` and marked "date only from a Bootleg/Promotion/Pseudo-Release" (up to five status
+  checks per track). Candidates whose base title matches but whose title notes differ show their full title.
+- Release browses and recording searches are cached for the run.
+
 ## [0.2.1] - 2026-11-29
 
 ### Fixed
@@ -115,6 +153,8 @@ First public release.
   0.2.0) with evidence classes (same ISRC, same title/artist/length, unlinked remix).
 - `beet write` picks up changes to the plugin's tags.
 
-[Unreleased]: https://github.com/Taruper/beets-firstreleasedate/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Taruper/beets-firstreleasedate/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Taruper/beets-firstreleasedate/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/Taruper/beets-firstreleasedate/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Taruper/beets-firstreleasedate/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Taruper/beets-firstreleasedate/releases/tag/v0.1.0
