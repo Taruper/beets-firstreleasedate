@@ -1218,3 +1218,362 @@ def test_acoustid_mode_values():
                         (True, "list"), ("ADOPT", "adopt"), ("whatever", "list")]:
         plugin.config["acoustid"] = value
         assert plugin.acoustid_mode() == mode, value
+
+
+# opt-in adoption (acoustid: adopt): two independent signals, Official release, all candidates agree
+
+def adopt_item(**extra):
+    values = {"title": "Cold Feet", "mb_trackid": COLD_FEET, "mb_artistid": MAC_MILLER, "length": 96.0,
+              fr.DATE_FIELD: "2022-07-22", fr.SUSPECT_FIELD: 1}
+    values.update(extra)
+    return Item(values)
+
+
+def cold_feet_pool():
+    return fr.adoption_pool(adopt_item(), cold_feet_api().searches["Cold Feet"])
+
+
+def always(answer):
+    return lambda rid, date: answer
+
+
+def test_adoption_takes_the_official_recording_sharing_an_acoustid():
+    pool = cold_feet_pool()
+    assert [r["id"] for r in pool] == [COLD_FEET_2011, COLD_FEET_BOOTLEG]  # own recording left out
+    official = {COLD_FEET_2011: True, COLD_FEET_BOOTLEG: False}
+    choice = fr.adoption_choice(adopt_item(), {}, pool, {k: frozenset(v) for k, v in COLD_FEET_ACOUSTIDS.items()},
+                                lambda rid, date: official[rid])
+    assert choice == (COLD_FEET_2011, "2011-10-14")
+
+
+def acoustids(**links):
+    return {k: frozenset(v) for k, v in links.items()}
+
+
+def test_adoption_needs_a_shared_acoustid_and_an_acoustid_of_its_own():
+    pool = [search_rec("old", "2011", "Cold Feet", 96000, (MAC_MILLER,))]
+    assert fr.adoption_choice(adopt_item(mb_trackid="own"), {}, pool, acoustids(own=["x"], old=["y"]),
+                              always(True)) is None
+    assert fr.adoption_choice(adopt_item(mb_trackid="own"), {}, pool, acoustids(own=[], old=["y"]),
+                              always(True)) is None
+    assert fr.adoption_choice(adopt_item(mb_trackid="own"), {}, pool, acoustids(own=["y"], old=["y"]),
+                              always(True)) == ("old", "2011")
+
+
+def test_disagreeing_candidates_are_only_listed():
+    item = adopt_item(mb_trackid="own")
+    pool = [search_rec("a", "2009-05", "Cold Feet", None, (MAC_MILLER,)),
+            search_rec("b", "2011-10-14", "Cold Feet", None, (MAC_MILLER,))]
+    assert fr.adoption_choice(item, {}, pool, acoustids(own=["t"], a=["t"], b=["t"]), always(True)) is None
+    # the same year with different precision: only the year is adopted
+    pool[0]["first_release_date"] = "2011"
+    assert fr.adoption_choice(item, {}, pool, acoustids(own=["t"], a=["t"], b=["t"]), always(True)) == ("b", "2011")
+
+
+@pytest.mark.parametrize("disambiguation", ["live", "demo", "acoustic", "instrumental", "re-recording",
+                                            "2011 remaster", "radio edit", "single version", "Taylor's Version"])
+def test_other_version_words_never_adopt(disambiguation):
+    item = adopt_item(mb_trackid="own")
+    pool = [search_rec("other", "2011", "Cold Feet", None, (MAC_MILLER,), disambiguation=disambiguation),
+            search_rec("plain", "2011", "Cold Feet", None, (MAC_MILLER,))]
+    # sharing an AcoustID with another version is conflicting evidence: not even the plain one is adopted
+    assert fr.adoption_choice(item, {}, pool, acoustids(own=["t"], other=["t"], plain=["t"]), always(True)) is None
+    assert fr.adoption_choice(item, {}, pool, acoustids(own=["t"], plain=["t"]), always(True)) == ("plain", "2011")
+
+
+def test_same_version_words_may_adopt():
+    item = adopt_item(mb_trackid="own", title="Nemur (Walls of Guitars) (acoustic)")
+    pool = fr.adoption_pool(item, [search_rec("4071ed58", "2010-11-08", "Nemur (Walls of Guitars acoustic)", None,
+                                              (MAC_MILLER,)),
+                                   search_rec("7e352d2b", "2009-04-21", "Nemur (Walls of Guitars)", None,
+                                              (MAC_MILLER,))])
+    assert [r["id"] for r in pool] == ["4071ed58"]  # the whole title counts
+    assert fr.adoption_choice(item, {}, pool, acoustids(own=["t"], **{"4071ed58": ["t"]}), always(True)) == (
+        "4071ed58", "2010-11-08")
+
+
+@pytest.mark.parametrize("status", [False, None])
+def test_adoption_needs_an_official_release(status):
+    pool = [search_rec("old", "2011", "Cold Feet", None, (MAC_MILLER,))]
+    assert fr.adoption_choice(adopt_item(mb_trackid="own"), {}, pool, acoustids(own=["t"], old=["t"]),
+                              always(status)) is None
+
+
+@pytest.mark.parametrize("rec", [
+    search_rec("same-year", "2022-01", "Cold Feet", None, (MAC_MILLER,)),  # not a year earlier
+    search_rec("feat", "2011", "Cold Feet", None, (MAC_MILLER, "guest")),  # other artists
+    search_rec("other-artist", "2011", "Cold Feet", None, ("someone",)),
+    search_rec("other-title", "2011", "Cold Feet (Part II)", None, (MAC_MILLER,)),
+    search_rec("live-title", "2011", "Cold Feet (live)", None, (MAC_MILLER,)),
+    search_rec("video", "2011", "Cold Feet", None, (MAC_MILLER,), video=True),
+    search_rec("nodate", "", "Cold Feet", None, (MAC_MILLER,)),
+])
+def test_adoption_pool_needs_same_artists_same_title_and_an_earlier_year(rec):
+    assert fr.adoption_pool(adopt_item(), [rec]) == []
+
+
+def test_gladiators_rerecording_trap_is_not_adopted():
+    # The Gladiators "Fling It Gimme" (Soul Jamaica 2025): the 1984 "Serious Thing" recording is the Nighthawk
+    # re-recording (length ±1 s - B1 in the work list). It shares an AcoustID with a 2022 Nighthawk best-of, not
+    # with the Soul Jamaica recording: nothing to adopt.
+    item = Item(title="Fling It Gimme", mb_trackid="soul", mb_artistid="gladiators", length=170.0,
+                **{fr.DATE_FIELD: "2025", fr.SUSPECT_FIELD: 1})
+    pool = fr.adoption_pool(item, [search_rec("4e6d27ce", "1984", "Fling It Gimme", 171000, ("gladiators",)),
+                                   search_rec("23323fa9", "2006", "Fling It Gimme", 167000, ("gladiators",))])
+    assert len(pool) == 2
+    links = acoustids(soul=["soul-fp"], **{"4e6d27ce": ["nighthawk-fp"], "23323fa9": ["other-fp"]})
+    assert fr.adoption_choice(item, {}, pool, links, always(True)) is None
+
+
+def test_versions_of_their_own_are_never_adopted():
+    assert fr.own_is_version(Item(title="America (2020 remastered)"), {})
+    assert fr.own_is_version(Item(title="Song"), {"disambiguation": "2007 remix"})
+    assert not fr.own_is_version(Item(title="Cold Feet"), {"title": "Cold Feet", "disambiguation": ""})
+    plugin = plugin_with(FakeAPI(recordings={"own": {"title": "America (2020 remastered)"}}),
+                         acoustid_mode="adopt", follow_versions="no")
+    item = adopt_item(mb_trackid="own", title="America (2020 remastered)")
+    assert plugin.acoustid_fields(item) == {}  # no search, no AcoustID request (no_acoustid would fail)
+
+
+@pytest.mark.parametrize("mode", ["list", "off"])
+def test_without_adopt_nothing_is_adopted_and_acoustid_not_asked(mode):
+    plugin = plugin_with(cold_feet_api(), acoustid_mode=mode, follow_versions="no")
+    assert plugin.original_fields(adopt_item()) == {}
+    assert not [c for c in plugin._api.calls if c[0] == "search"]
+
+
+def test_only_suspect_tracks_are_adopted():
+    plugin = plugin_with(cold_feet_api(), acoustid_mode="adopt", follow_versions="no")
+    assert plugin.original_fields(adopt_item(**{fr.SUSPECT_FIELD: None})) == {}
+    assert plugin._api.calls == []
+
+
+def test_original_fields_adopt_marks_the_source():
+    server = acoustid_server(COLD_FEET_ACOUSTIDS)
+    plugin = plugin_with(cold_feet_api(), acoustid=server, acoustid_mode="adopt", follow_versions="all")
+    assert plugin.original_fields(adopt_item()) == {
+        fr.ORIG_DATE_FIELD: "2011-10-14", fr.ORIG_ID_FIELD: COLD_FEET_2011, fr.ORIG_SOURCE_FIELD: "acoustid"}
+
+
+def test_a_musicbrainz_link_comes_before_acoustid():
+    api = cold_feet_api()
+    api.recordings[COLD_FEET] = {"first_release_date": "2022-07-22", "recording_relations": [rel("edit", "src")]}
+    api.recordings["src"] = {"first_release_date": "2011-10-14"}
+    plugin = plugin_with(api, acoustid_mode="adopt", follow_versions="all")
+    assert plugin.original_fields(adopt_item()) == {fr.ORIG_DATE_FIELD: "2011-10-14", fr.ORIG_ID_FIELD: "src"}
+
+
+@pytest.mark.parametrize("server", [acoustid_server({}, fail=OSError("timed out")),
+                                    acoustid_server({}, status=429, answer={"status": "error"})],
+                         ids=["timeout", "429"])
+def test_acoustid_down_while_adopting_is_unknown(server):
+    plugin = plugin_with(cold_feet_api(), acoustid=server, acoustid_mode="adopt", follow_versions="no")
+    with pytest.raises(fr.LookupFailed):
+        plugin.original_fields(adopt_item())
+
+
+# adoption in `beet firstreleasedate` (fill)
+
+def cold_feet_release(date="2022-07-22"):
+    track = TrackInfo(title="Cold Feet", track_id=COLD_FEET, release_track_id="rt", **{fr.DATE_FIELD: date})
+    info = AlbumInfo(tracks=[track], album_id="b0893d3c-2d6b-4a12-b1fe-341f594485d5", va=False,
+                     albumtypes=["album", "compilation"], year=2022, month=7, day=22, original_year=2022,
+                     original_month=7, original_day=22, data_source="MusicBrainz")
+    fr.check_album(info)  # albuminfo_received
+    return info
+
+
+@pytest.fixture
+def cold_feet_file(lib, tmp_path, monkeypatch):
+    def make(date="2022-07-22", **extra):
+        item = cold_feet(lib, path=os.fsencode(str(wav(tmp_path / "cold-feet.wav"))), **extra)
+        item.write()
+        monkeypatch.setattr(fr.metadata_plugins, "album_for_id", lambda *a: cold_feet_release(date))
+        return item
+    return make
+
+
+def test_fill_adopts_writes_the_tag_and_a_second_run_changes_nothing(lib, cold_feet_file, capsys):
+    item = cold_feet_file()
+    server = acoustid_server(COLD_FEET_ACOUSTIDS)
+    totals = plugin_with(cold_feet_api(), acoustid=server, acoustid_mode="adopt").fill(lib, [], pretend=False)
+    assert totals["changed"] == 1 and totals["adopted"] == 1 and totals["suspect"] == 1
+    assert "(original 2011-10-14 adopted via AcoustID)" in capsys.readouterr().out
+    stored = lib.get_item(item.id)
+    assert stored[fr.DATE_FIELD] == "2022-07-22"  # MusicBrainz' own value stays
+    assert (stored[fr.ORIG_DATE_FIELD], stored[fr.ORIG_ID_FIELD], stored[fr.ORIG_SOURCE_FIELD]) == (
+        "2011-10-14", COLD_FEET_2011, "acoustid")
+    assert file_tags(stored) == ("2022-07-22", "2011-10-14")
+    again = plugin_with(cold_feet_api(), acoustid=acoustid_server(COLD_FEET_ACOUSTIDS), acoustid_mode="adopt")
+    totals = again.fill(lib, [], pretend=False)
+    assert totals["changed"] == 0 and totals["adopted"] == 1
+
+
+def test_fill_pretend_adopts_nothing(lib, cold_feet_file):
+    item = cold_feet_file()
+    plugin_with(cold_feet_api(), acoustid=acoustid_server(COLD_FEET_ACOUSTIDS), acoustid_mode="adopt").fill(
+        lib, [], pretend=True)
+    assert fr.ORIG_DATE_FIELD not in lib.get_item(item.id).keys()
+
+
+ADOPTED = {fr.ORIG_DATE_FIELD: "2011-10-14", fr.ORIG_ID_FIELD: COLD_FEET_2011, fr.ORIG_SOURCE_FIELD: "acoustid"}
+
+
+@pytest.mark.parametrize("server", [acoustid_server({}, fail=OSError("timed out")),
+                                    acoustid_server({}, status=429, answer={"status": "error"}),
+                                    acoustid_server({}, status=503, answer={})], ids=["timeout", "429", "503"])
+def test_fill_keeps_an_adopted_date_when_acoustid_is_down(lib, cold_feet_file, server):
+    item = cold_feet_file(**ADOPTED)
+    item.write()
+    totals = plugin_with(cold_feet_api(), acoustid=server, acoustid_mode="adopt").fill(lib, [], pretend=False)
+    stored = lib.get_item(item.id)
+    assert totals["changed"] == 0 and totals["lookup_failed"] == 1
+    assert {f: stored.get(f) for f in ADOPTED} == ADOPTED
+    assert file_tags(stored) == ("2022-07-22", "2011-10-14") and fr.PENDING_FIELD not in stored.keys()
+
+
+def test_fill_keeps_an_adopted_date_when_the_search_fails(lib, cold_feet_file, monkeypatch):
+    item = cold_feet_file(**ADOPTED)
+    monkeypatch.setattr(fr.time, "sleep", lambda s: None)
+
+    class SearchDown(FakeAPI):
+        def search(self, entity, filters, limit=None):
+            raise OSError("503")
+
+    totals = plugin_with(SearchDown(), acoustid_mode="adopt").fill(lib, [], pretend=False)
+    assert totals["lookup_failed"] == 1 and lib.get_item(item.id)[fr.ORIG_SOURCE_FIELD] == "acoustid"
+
+
+def test_fill_drops_an_adopted_date_that_is_no_longer_backed(lib, cold_feet_file):
+    item = cold_feet_file(**ADOPTED)
+    item.write()
+    no_longer_shared = acoustid_server({COLD_FEET: [SHARED], COLD_FEET_2011: ["dfb2c962"]})
+    totals = plugin_with(cold_feet_api(), acoustid=no_longer_shared, acoustid_mode="adopt").fill(
+        lib, [], pretend=False)
+    stored = lib.get_item(item.id)
+    assert totals["changed"] == 1 and not any(f in stored.keys() for f in ADOPTED)
+    assert file_tags(stored) == ("2022-07-22", None)
+
+
+@pytest.mark.parametrize("mode", ["list", "off"])
+def test_turning_adopt_off_removes_adopted_dates_on_the_next_refresh(lib, cold_feet_file, mode):
+    item = cold_feet_file(**ADOPTED)
+    plugin_with(cold_feet_api(), acoustid_mode=mode).fill(lib, [], pretend=False)  # no AcoustID request
+    assert not any(f in lib.get_item(item.id).keys() for f in ADOPTED)
+
+
+def test_merged_at_musicbrainz_replaces_the_adopted_date(lib, cold_feet_file):
+    # after the merge the recording's own date is 2011: not suspect, nothing adopted, the guard drops the old value
+    item = cold_feet_file(date="2011-10-14", **ADOPTED)
+    totals = plugin_with(cold_feet_api(), acoustid_mode="adopt").fill(lib, [], pretend=False)
+    stored = lib.get_item(item.id)
+    assert totals["changed"] == 1 and stored[fr.DATE_FIELD] == "2011-10-14"
+    assert fr.SUSPECT_FIELD not in stored.keys() and not any(f in stored.keys() for f in ADOPTED)
+
+
+def test_kept_adopted_date_still_has_to_be_strictly_earlier(lib, cold_feet_file):
+    # AcoustID down, but MusicBrainz now dates the recording 2011-05: the kept 2011-10-14 is not earlier - dropped
+    item = cold_feet_file(date="2011-05", **ADOPTED)
+    plugin_with(cold_feet_api(), acoustid=acoustid_server({}, fail=OSError("down")),
+                acoustid_mode="adopt").fill(lib, [], pretend=False)
+    assert not any(f in lib.get_item(item.id).keys() for f in ADOPTED)
+
+
+def test_worklist_lists_adopted_tracks_without_searching(lib, capsys):
+    cold_feet(lib, **ADOPTED)
+    api = FakeAPI()
+    totals = plugin_with(api, acoustid_mode="adopt", follow_versions="no").worklist(lib, [])
+    out = capsys.readouterr().out
+    assert totals["FA"] == 1 and api.calls == [("recording", COLD_FEET)]  # only the class M check, no search
+    assert "[FA] Mac Miller - Cold Feet" in out and "adopted via AcoustID - merge/link at MusicBrainz" in out
+    assert f"adopted: 2011-10-14  https://musicbrainz.org/recording/{COLD_FEET_2011}" in out
+    assert "–" not in out
+
+
+def test_remove_clears_the_source_marker(lib, cold_feet_file):
+    item = cold_feet_file(**ADOPTED)
+    item.write()
+    totals = plugin_with().remove(lib, [], pretend=False)
+    stored = lib.get_item(item.id)
+    assert totals["fields_removed"] == 1
+    assert not any(f in stored.keys() for f in (*fr.STORED_FIELDS, fr.ORIG_SOURCE_FIELD))
+    assert file_tags(stored) == (None, None)
+
+
+# adoption on import, re-import and mbsync
+
+def test_import_adopts_for_a_suspect_track():
+    plugin = plugin_with(cold_feet_api(), acoustid=acoustid_server(COLD_FEET_ACOUSTIDS), acoustid_mode="adopt")
+    item = BeetsItem(title="Cold Feet", mb_trackid=COLD_FEET, mb_artistid=MAC_MILLER, length=96.0, comp=True,
+                     data_source="MusicBrainz")
+    track = TrackInfo(title="Cold Feet", **{fr.DATE_FIELD: "2022-07-22", fr.SUSPECT_FIELD: 1})
+    plugin.imported(None, Task([item], [track]))
+    assert {f: item.get(f) for f in ADOPTED} == ADOPTED
+
+
+def test_import_with_acoustid_down_keeps_what_is_stored():
+    plugin = plugin_with(cold_feet_api(), acoustid=acoustid_server({}, fail=OSError("down")), acoustid_mode="adopt")
+    item = BeetsItem(title="Cold Feet", mb_trackid=COLD_FEET, mb_artistid=MAC_MILLER, length=96.0, comp=True,
+                     data_source="MusicBrainz", **ADOPTED)
+    plugin.imported(None, Task([item], [TrackInfo(title="Cold Feet", **{fr.DATE_FIELD: "2022-07-22",
+                                                                        fr.SUSPECT_FIELD: 1})]))
+    assert {f: item.get(f) for f in ADOPTED} == ADOPTED and fr.PENDING_FIELD not in item.keys()
+
+
+def adopted_library_track(lib, tmp_path):
+    item, folder = library_track(lib, tmp_path)  # date 1999 suspect, original 1990 from "src"
+    item[fr.ORIG_SOURCE_FIELD] = "acoustid"
+    item.store()
+    return item, folder
+
+
+def reimport_api():
+    return FakeAPI(searches={"Song": [search_rec("cand", "1985-02", "Song", None, ("a",))]},
+                   releases={"cand": [release("lp", "Official", "1985-02")]},
+                   recordings={"newrec": {"title": "Song", "first_release_date": "2000"}})
+
+
+@pytest.mark.parametrize("links, expected, tag", [
+    ({"newrec": ["fp"], "cand": ["fp"]}, ("1985-02", "cand", "acoustid"), "1985-02"),  # adopted afresh
+    ({"newrec": ["fp"], "cand": ["other"]}, (None, None, None), None),  # no longer backed: removed
+    (None, ("1990", "src", "acoustid"), "1990"),  # AcoustID down: kept, file tag too
+], ids=["adopted", "removed", "acoustid-down"])
+def test_reimport_recomputes_or_keeps_adopted_dates(lib, tmp_path, run_import, links, expected, tag):
+    _, folder = adopted_library_track(lib, tmp_path)
+    server = acoustid_server(links or {}, fail=None if links else OSError("down"))
+    plugin_with(reimport_api(), acoustid=server, acoustid_mode="adopt", follow_versions="no")
+    new = run_import(release_info("2000"), paths=[folder])
+    assert len(lib.items()) == 1 and new.get(fr.DATE_FIELD) == "2000" and int(new[fr.SUSPECT_FIELD]) == 1
+    assert (new.get(fr.ORIG_DATE_FIELD), new.get(fr.ORIG_ID_FIELD), new.get(fr.ORIG_SOURCE_FIELD)) == expected
+    assert file_tags(new) == ("2000", tag)
+
+
+def mbsync(item, track):
+    info = AlbumInfo(tracks=[track], va=True, year=2022, original_year=2022, data_source="MusicBrainz", album_id="a")
+    fr.check_album(info)
+    AlbumMatch(Distance(), info, {item: track}).apply_metadata(from_scratch=False)
+
+
+@pytest.mark.parametrize("date, track_id, kept", [
+    ("2022-07-22", COLD_FEET, True),  # still the same doubtful date of the same recording
+    ("2011-10-14", COLD_FEET, False),  # merged at MusicBrainz: no longer suspect (and not earlier)
+    ("2022-07-22", "other-recording", False),  # matched with another recording
+])
+def test_mbsync_keeps_adopted_dates_only_while_they_are_backed(lib, date, track_id, kept):
+    plugin_with(acoustid_mode="adopt")
+    item = BeetsItem(title="Cold Feet", mb_trackid=COLD_FEET, mb_releasetrackid="rt", comp=True,
+                     data_source="MusicBrainz", **{fr.DATE_FIELD: "2022-07-22", fr.SUSPECT_FIELD: 1, **ADOPTED})
+    lib.add_album([item])
+    mbsync(item, TrackInfo(title="Cold Feet", track_id=track_id, release_track_id="rt", **{fr.DATE_FIELD: date}))
+    assert ({f: item.get(f) for f in ADOPTED} == ADOPTED) is kept
+    if not kept:
+        assert not any(item.get(f) for f in ADOPTED) and fr.pending_tags(item) == {fr.ORIG_DATE_FIELD}
+
+
+def test_mbsync_leaves_relationship_originals_alone_when_not_suspect(lib):
+    plugin_with()
+    item = BeetsItem(title="t", mb_trackid="r", mb_releasetrackid="rt", data_source="MusicBrainz",
+                     **{fr.DATE_FIELD: "2007", fr.ORIG_DATE_FIELD: "1980", fr.ORIG_ID_FIELD: "src"})
+    lib.add_album([item])
+    mbsync(item, TrackInfo(title="t", track_id="r", release_track_id="rt", **{fr.DATE_FIELD: "2007"}))
+    assert item[fr.ORIG_DATE_FIELD] == "1980"

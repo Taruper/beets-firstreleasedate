@@ -100,7 +100,12 @@ ORIG_YEAR_FIELD = "original_recording_first_release_year"
 ORIG_ID_FIELD = "mb_original_recordingid"
 ORIG_TAG = "ORIGINAL_RECORDING_FIRSTRELEASEDATE"
 UNLINKED_FIELD = "recording_version_unlinked"
-ORIG_FIELDS = (ORIG_DATE_FIELD, ORIG_ID_FIELD, UNLINKED_FIELD)
+# where an original date without a MusicBrainz relationship came from ("acoustid": adopted, see acoustid_fields);
+# absent for originals found over a MusicBrainz relationship
+ORIG_SOURCE_FIELD = "original_recording_source"
+ACOUSTID_SOURCE = "acoustid"
+ORIG_LINK_FIELDS = (ORIG_DATE_FIELD, ORIG_ID_FIELD, ORIG_SOURCE_FIELD)  # always set and removed together
+ORIG_FIELDS = (*ORIG_LINK_FIELDS, UNLINKED_FIELD)
 STORED_FIELDS = (DATE_FIELD, SUSPECT_FIELD, *ORIG_FIELDS)
 TAG_FIELDS = (DATE_FIELD, ORIG_DATE_FIELD)
 # tag fields ("a;b") this plugin removed from the item whose tags are still to be deleted from the file: kept in the
@@ -157,11 +162,11 @@ def original_is_earlier(own_value, original_value) -> bool:
 
 
 def drop_invalid_original(values: dict) -> bool:
-    """Guard: remove the original date (and its recording id) from `values` (field -> value, None = remove) when it
+    """Guard: remove the original date (and its recording id and source) from `values` (field -> value, None = remove) when it
     is not strictly earlier than the recording's own date - players show the original first, so such a value would
     show a wrong song year. Returns whether something was dropped."""
     if values.get(ORIG_DATE_FIELD) and not original_is_earlier(values.get(DATE_FIELD), values[ORIG_DATE_FIELD]):
-        values[ORIG_DATE_FIELD] = values[ORIG_ID_FIELD] = None
+        values.update(dict.fromkeys(ORIG_LINK_FIELDS))
         return True
     return False
 
@@ -482,6 +487,8 @@ EVIDENCE_LABELS = {
     "A": "same ISRC as a recording from an earlier year - almost certainly the same recording, entered twice",
     "F": "same AcoustID (audio fingerprint) as an earlier recording of the same artist and title - very likely the "
          "same audio, check",
+    "FA": "adopted via AcoustID - merge/link at MusicBrainz (the earlier recording's date is stored as original: same "
+          "artist and title, shared AcoustID, earlier Official release)",
     "B1": "same artist and title, length ±2 s, earlier year, not only from a Bootleg/Promotion/Pseudo-Release - "
           "possibly the same recording, check",
     "W": "same artist, same work, earlier year, length ±5 s, neither live nor cover according to MusicBrainz - "
@@ -496,7 +503,7 @@ EVIDENCE_LABELS = {
     "I": "an ISRC of this track was assigned in an earlier year than the stored first release - evidence to check, "
          "never applied",
 }
-LISTED = {"A", "F", "B1", "W", "V", "M", "S", "I"}
+LISTED = {"A", "F", "FA", "B1", "W", "V", "M", "S", "I"}
 OWN_VERSION_RE = re.compile(r"\b(live|remix|remixed|mix|version|edit|cover|re-?recorded|re-?recording|acoustic|demo|"
                             r"dub|instrumental|unplugged|extended|rework|reprise|medley)\b", re.IGNORECASE)
 
@@ -740,6 +747,86 @@ def official_first_release(first_release_date, releases: list[dict] | None) -> b
     return any(_status(r) == "official" for r in earliest)
 
 
+# words that make a recording another version of a song for the AcoustID adoption: a candidate is only adopted when
+# its title and disambiguation carry exactly the same of these words as the track (broader than the work list on
+# purpose - better no date than a wrong one)
+DIFFERENT_VERSION_RE = re.compile(
+    r"\b(live|remix|remixed|mix|mixed|version|edit|edited|cover|re-?recorded|re-?recording|re-?record|acoustic|demo|"
+    r"dub|instrumental|unplugged|extended|rework|reprise|medley|karaoke|a ?cappella|remaster|remastered|mono|"
+    r"stereo|radio|single|session|take|alternate|alternative|rough|outtake|rehearsal|orchestral|piano|clean|"
+    r"explicit|censored|sped|slowed|reverb|early|original|bonus)\b"
+    r"|\b\w+['’]s version\b",
+    re.IGNORECASE)
+
+
+def full_title_key(title: str) -> str:
+    """The whole title (notes in brackets included), without case, spaces and punctuation:
+    'Nemur (Walls of Guitars) (acoustic)' and 'Nemur (Walls of Guitars acoustic)' are the same."""
+    return NON_WORD_RE.sub("", (title or "").casefold())
+
+
+def adoption_pool(item, results) -> list[dict]:
+    """Search results that may be adopted from: recordings credited to exactly the track's artists, with the same
+    title (also the notes in brackets), no music video, first released at least one calendar year earlier. Earliest
+    first, at most ACOUSTID_MAX_CANDIDATES."""
+    own_year = year_of(item.get(DATE_FIELD))
+    artists = artist_ids(item)
+    title = item.get("title") or ""
+    if not own_year or not artists or not title:
+        return []
+    pool = []
+    for rec in results or []:
+        year = year_of(rec.get("first_release_date"))
+        if (rec.get("id") == item.get("mb_trackid") or rec.get("video") or credited_ids(rec) != artists
+                or not year or year >= own_year
+                or title_key(rec.get("title") or "") != title_key(title)
+                or full_title_key(rec.get("title")) != full_title_key(title)):
+            continue
+        pool.append(rec)
+    pool.sort(key=lambda r: _sort_key(parse_date(r["first_release_date"])))
+    return pool[:ACOUSTID_MAX_CANDIDATES]
+
+
+def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, official) -> tuple[str, str] | None:
+    """The earlier recording whose date is adopted for a doubtful track → (recording id, date), or None.
+
+    Two independent signals are required - the same audio (a shared AcoustID track id) AND the same song by name
+    (exactly the same artists and title, `adoption_pool`) - plus:
+    * the candidate carries exactly the same version words as the track (no live, demo, remaster, … beyond them);
+      a candidate sharing an AcoustID but with other version words is conflicting evidence: nothing is adopted;
+    * its date comes from an Official release (`official(id, date)` → True/False/None; None = cannot be told,
+      which also stops the adoption);
+    * all qualifying candidates agree on the year. When their full dates differ only the year is adopted.
+    `acoustids`: {recording id: AcoustID track ids} for the track and the pool."""
+    own_ids = acoustids.get(item.get("mb_trackid")) or frozenset()
+    if not own_ids:
+        return None
+    own_words = words(DIFFERENT_VERSION_RE, f"{item.get('title') or ''} {own_rec.get('disambiguation') or ''}")
+    qualifying = []
+    for rec in pool:
+        if not own_ids & (acoustids.get(rec["id"]) or frozenset()):
+            continue
+        rec_words = words(DIFFERENT_VERSION_RE, f"{rec.get('title') or ''} {rec.get('disambiguation') or ''}")
+        if rec_words != own_words:
+            return None
+        status = official(rec["id"], rec["first_release_date"])
+        if status is None:
+            return None
+        if status:
+            qualifying.append(rec)
+    if not qualifying or len({year_of(r["first_release_date"]) for r in qualifying}) != 1:
+        return None
+    best = min(qualifying, key=lambda r: _sort_key(parse_date(r["first_release_date"])))
+    dates = {format_date(parse_date(r["first_release_date"])) for r in qualifying}
+    return best["id"], dates.pop() if len(dates) == 1 else str(year_of(best["first_release_date"]))
+
+
+def own_is_version(item, own_rec: dict) -> bool:
+    """Does the track call itself a remix/edit/mix/remaster? Then its source belongs linked at MusicBrainz
+    ("remix of", "edit of") - never adopted over AcoustID."""
+    return bool(VERSION_WORDS_RE.search(f"{title_version_part(item.get('title') or '')} {version_notes(own_rec)}"))
+
+
 def needs_status_check(item) -> bool:
     """Is the track's date earlier than its regular album's first release (a year earlier at least)? Normal for a
     single before the album – but also what a misdated bootleg or an early promo looks like."""
@@ -924,20 +1011,53 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         return mode == "all" or is_compilation(item)
 
     def original_fields(self, item) -> dict:
-        """{ORIG_*: value} for an item whose recording was made from an earlier one, else {}.
-        Raises LookupFailed when MusicBrainz could not be asked - callers then keep the stored values."""
-        if not item.get("mb_trackid") or not from_musicbrainz(item) or not self.wants_versions(item):
+        """{ORIG_*: value} for an item whose recording was made from an earlier one (MusicBrainz relationship, or -
+        with `acoustid: adopt` - an earlier recording of the same audio, see acoustid_fields), else {}.
+        Raises LookupFailed when MusicBrainz or AcoustID could not be asked - callers then keep the stored values."""
+        if not item.get("mb_trackid") or not from_musicbrainz(item):
             return {}
-        strict = lambda rid: self._lookup(rid, strict=True)  # noqa: E731
-        found = find_original(strict, item.get("mb_trackid"), parse_date(item.get(DATE_FIELD)))
-        if not found:
+        if self.wants_versions(item):
+            strict = lambda rid: self._lookup(rid, strict=True)  # noqa: E731
+            found = find_original(strict, item.get("mb_trackid"), parse_date(item.get(DATE_FIELD)))
+            if found:
+                rid, date = found
+                return {ORIG_DATE_FIELD: date, ORIG_ID_FIELD: rid}
             own = strict(item.get("mb_trackid"))
             # a recording linked as identical ("first track release") has its link – class M, not "unlinked"
             if VERSION_WORDS_RE.search(version_notes(own, item)) and not derived_from(own) and not duplicates_of(own):
                 return {UNLINKED_FIELD: 1}
+        return self.acoustid_fields(item)
+
+    def acoustid_fields(self, item) -> dict:
+        """`acoustid: adopt`: {original date, its recording id, source "acoustid"} for a doubtful (suspect) track
+        when an earlier recording of the same artist and title shares an AcoustID with it and passes every rule of
+        `adoption_choice`; else {}. MusicBrainz' own date field stays untouched.
+
+        Costs (adopt only, suspect tracks only): the track's recording lookup (cached from follow_versions), one
+        MusicBrainz search, one AcoustID request, one release browse per candidate sharing an AcoustID. Raises
+        LookupFailed when one of these answers is unknown - an unreachable server never removes an adopted date."""
+        own = parse_date(item.get(DATE_FIELD))
+        if (not item.get(SUSPECT_FIELD) or not own or not item.get("mb_artistid") or not item.get("title")
+                or self.acoustid_mode() != "adopt"):
             return {}
-        rid, date = found
-        return {ORIG_DATE_FIELD: date, ORIG_ID_FIELD: rid}
+        own_rec = self._lookup(item.get("mb_trackid"), strict=True)
+        if own_is_version(item, own_rec):
+            return {}
+        pool = adoption_pool(item, self._search(item, strict=True))
+        if not pool:
+            return {}
+        acoustids = self._acoustid_client().tracks([item.get("mb_trackid"), *(rec["id"] for rec in pool)])
+        if acoustids is None:
+            raise LookupFailed("AcoustID")
+        choice = adoption_choice(item, own_rec, pool, acoustids, self._official)
+        if not choice:
+            return {}
+        rid, date = choice
+        return {ORIG_DATE_FIELD: date, ORIG_ID_FIELD: rid, ORIG_SOURCE_FIELD: ACOUSTID_SOURCE}
+
+    def _official(self, recording_id: str, first_release_date) -> bool | None:
+        """Does this recording's first release date come from an Official release? None = cannot be told."""
+        return official_first_release(first_release_date, self._releases(recording_id))
 
     @staticmethod
     def _matched(task) -> list[tuple[object, object]]:
@@ -971,7 +1091,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 # the guard also covers a kept original that the new own date no longer allows
                 if drop_invalid_original({DATE_FIELD: item.get(DATE_FIELD), ORIG_DATE_FIELD: item.get(ORIG_DATE_FIELD),
                                           **values}):
-                    values[ORIG_DATE_FIELD] = values[ORIG_ID_FIELD] = None
+                    values.update(dict.fromkeys(ORIG_LINK_FIELDS))
                 self._set(item, values)
                 decisions.append((item, values, pending_tags(item)))
         except Exception as exc:  # noqa: BLE001
@@ -987,7 +1107,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 self._set(item, values)
                 current = {f: item.get(f) for f in (DATE_FIELD, ORIG_DATE_FIELD)}
                 if drop_invalid_original(current):
-                    self._remove(item, [ORIG_DATE_FIELD, ORIG_ID_FIELD])
+                    self._remove(item, ORIG_LINK_FIELDS)
                 # the replaced item's pending deletions may have overwritten this run's ones: keep both
                 set_pending_tags(item, pending | pending_tags(item))
                 item.store()
@@ -1027,7 +1147,13 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 self._remove(item, [f for f in (DATE_FIELD, SUSPECT_FIELD) if track.get(f) is None])
                 if item.get(ORIG_DATE_FIELD) and not original_is_earlier(track.get(DATE_FIELD),
                                                                          item.get(ORIG_DATE_FIELD)):
-                    self._remove(item, [ORIG_DATE_FIELD, ORIG_ID_FIELD])
+                    self._remove(item, ORIG_LINK_FIELDS)
+                elif item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE and (
+                        not track.get(SUSPECT_FIELD) or (track.get("track_id") or item.get("mb_trackid"))
+                        != item.get("mb_trackid")):
+                    # an adopted date rests on a doubtful date of exactly this recording: the new data no longer
+                    # has either - drop it, `beet firstreleasedate` decides afresh (mbsync makes no requests)
+                    self._remove(item, ORIG_LINK_FIELDS)
         except Exception as exc:  # noqa: BLE001
             self._log.warning("firstreleasedate: mbsync check skipped: {0}", exc)
 
@@ -1097,8 +1223,10 @@ class FirstReleaseDatePlugin(BeetsPlugin):
     def _apply(self, item, new: dict, totals: dict, pretend: bool) -> None:
         """Compare an item with freshly fetched MusicBrainz values; store and write only what changed."""
         totals["tracks"] += 1
+        # the item as it will be after this refresh (what the original and the AcoustID rules look at)
         probe = {"mb_trackid": item.mb_trackid, "comp": item.comp, "albumtypes": item.get("albumtypes"),
-                 DATE_FIELD: new.get(DATE_FIELD)}
+                 "title": item.title, "artist": item.artist, "mb_artistid": item.mb_artistid, "mb_artistids": item.get("mb_artistids"),
+                 "length": item.length, DATE_FIELD: new.get(DATE_FIELD), SUSPECT_FIELD: new.get(SUSPECT_FIELD)}
         try:
             new = {**new, **self.original_fields(probe)}
         except LookupFailed:
@@ -1112,6 +1240,8 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             totals["suspect"] += 1
         if new.get(ORIG_DATE_FIELD):
             totals["original"] += 1
+        if new.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE:
+            totals["adopted"] = totals.get("adopted", 0) + 1
         old = {f: item.get(f) for f in STORED_FIELDS}
         stale = [f for f in COMPUTED_YEARS if f in item.keys()]  # stored by an early version
         if _comparable(old) == _comparable(new) and not stale:
@@ -1123,7 +1253,9 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             return
         totals["changed"] += 1
         ui.print_(f"{item.artist} - {item.title}: {old.get(DATE_FIELD) or '-'} -> {new.get(DATE_FIELD) or '-'}"
-                  + (f" (original {new[ORIG_DATE_FIELD]})" if new.get(ORIG_DATE_FIELD) else "")
+                  + (f" (original {new[ORIG_DATE_FIELD]}"
+                     + (" adopted via AcoustID" if new.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE else "") + ")"
+                     if new.get(ORIG_DATE_FIELD) else "")
                   + (" (remix/edit without link)" if new.get(UNLINKED_FIELD) else "")
                   + (" (suspect)" if new.get(SUSPECT_FIELD) else ""))
         if pretend:
@@ -1175,16 +1307,26 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             del item[PENDING_FIELD]
         return True
 
-    def _search(self, item):
+    def _search(self, item, strict: bool = False):
+        """Recordings of the track's (first) artist with its base title (MusicBrainz search, 100 results), cached
+        for the run. A failed search gives None, or raises LookupFailed with strict=True."""
+        key = ((item.get("mb_artistid") or "").split(";")[0].strip(), base_title(item.get("title") or ""))
+        if key in self._searches:
+            return self._searches[key]
         for attempt in range(3):  # MusicBrainz answers 503 when busy – wait and try again
             try:
-                return self._mb().search("recording", {"arid": item.mb_artistid.split(";")[0].strip(),
-                                                       "recording": base_title(item.title)}, limit=100)
+                results = self._mb().search("recording", {"arid": key[0], "recording": key[1]}, limit=100)
             except Exception as exc:  # noqa: BLE001 – one failed search must not end the list
                 if attempt == 2:
-                    self._log.warning("firstreleasedate: search for {0} failed: {1}", item, exc)
+                    self._log.warning("firstreleasedate: search for {0} failed: {1}",
+                                      f"{item.get('artist') or ''} - {item.get('title') or ''}", exc)
+                    if strict:
+                        raise LookupFailed(key[1]) from exc
                 else:
                     time.sleep(10 * (attempt + 1))
+            else:
+                self._searches[key] = results
+                return results
         return None
 
     def _isrc_hits(self, recording_id: str) -> tuple[dict, list[dict]]:
@@ -1292,7 +1434,9 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                        key=lambda i: (i.albumartist, i.album, i.disc, i.track))
         for item in items:
             self._isrc_year(item, totals)
-            if (item.get(SUSPECT_FIELD) or item.get(UNLINKED_FIELD)) and not item.get(ORIG_DATE_FIELD):
+            if item.get(ORIG_DATE_FIELD) and item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE:
+                self._adopted(item, totals)
+            elif (item.get(SUSPECT_FIELD) or item.get(UNLINKED_FIELD)) and not item.get(ORIG_DATE_FIELD):
                 self._evidence(item, totals, show_all)
             if item.get(ORIG_ID_FIELD) or self.wants_versions(item):
                 self._duplicate_links(item, totals)
@@ -1372,6 +1516,18 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             ui.print_(f"    same work: {self._describe(candidate, doubtful)}")
         if work_hits or work_note:
             ui.print_(f"    work: https://musicbrainz.org/work/{work_id}" + (f"  ({work_note})" if work_note else ""))
+
+    def _adopted(self, item, totals: dict) -> None:
+        """Class FA: a date adopted via AcoustID (`acoustid: adopt`). Read from the library, no request. Listed until
+        MusicBrainz has it right - after a merge or an "edit of" link the next refresh replaces it."""
+        totals["FA"] += 1
+        self._header("FA", item,
+                     "compilation recording not merged with (or linked to) the earlier recording at MusicBrainz",
+                     "compare the two recordings: merge if identical (same length), else add \"edit of\" from this "
+                     "recording to the earlier one; the next `beet firstreleasedate` then takes MusicBrainz' own "
+                     "data and drops the adopted value")
+        ui.print_(f"    adopted: {item.get(ORIG_DATE_FIELD)}  "
+                  f"https://musicbrainz.org/recording/{item.get(ORIG_ID_FIELD)}")
 
     @staticmethod
     def _describe(candidate, doubtful: set | frozenset = frozenset()) -> str:
