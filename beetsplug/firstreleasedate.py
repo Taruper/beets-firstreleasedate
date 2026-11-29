@@ -465,6 +465,14 @@ def title_version_part(title: str) -> str:
     return " ".join(parts)
 
 
+# "Original Mix" / "Original Version" name the plain version (electronic releases), never a remix or another version
+ORIGINAL_VERSION_RE = re.compile(r"\boriginal\s+(mix|version)\b", re.IGNORECASE)
+
+
+def without_original(text: str) -> str:
+    return ORIGINAL_VERSION_RE.sub(" ", text or "")
+
+
 def words(pattern: re.Pattern, text: str) -> frozenset[str]:
     """Version words of `pattern` found in `text`, lower case, without spaces/hyphens/apostrophes ("Re-Recorded" and
     "rerecorded" are the same word)."""
@@ -525,6 +533,22 @@ OWN_VERSION_RE = re.compile(r"\b(live|remix|remixed|mix|version|edit|cover|re-?r
                             r"dub|instrumental|unplugged|extended|rework|reprise|medley)\b", re.IGNORECASE)
 
 
+def own_kind_of(item, rec: dict) -> frozenset[str]:
+    """Version words of the track itself ("acoustic", "mix", "live", ...) - "Original Mix" does not count."""
+    return words(OWN_VERSION_RE, without_original(f"{item.get('title') or ''} {rec.get('disambiguation') or ''}"))
+
+
+def close_candidates(item, rec: dict, found: list) -> list:
+    """Candidates that may make a B1: earlier year, length ±2 s, and - for a version of its own - exactly the same
+    version words."""
+    own = year_of(item.get(DATE_FIELD))
+    close = [c for c in found if own and 0 < year_of(c[1]) < own and c[2] is not None and c[2] <= 2]
+    own_kind = own_kind_of(item, rec)
+    if own_kind:
+        close = [c for c in close if words(OWN_VERSION_RE, without_original(candidate_text(c))) == own_kind]
+    return close
+
+
 def evidence_class(item, rec: dict, isrc_hits: list[dict], found: list, unlinked: bool,
                    work_hits: list | tuple = (), acoustid_hits: list | tuple = (),
                    not_for_b1: set | frozenset = frozenset()) -> str:
@@ -541,14 +565,10 @@ def evidence_class(item, rec: dict, isrc_hits: list[dict], found: list, unlinked
     if own and any(0 < year_of(hit[0][1]) < own for hit in acoustid_hits):
         return "F"
     earlier = [c for c in found if own and 0 < year_of(c[1]) < own]
-    close = [c for c in earlier if c[2] is not None and c[2] <= 2 and c[0] not in not_for_b1]
-    own_kind = words(OWN_VERSION_RE, f"{item.get('title') or ''} {rec.get('disambiguation') or ''}")
-    if own_kind:
-        # a version of its own ("acoustic", "mix", "live"): only a candidate of exactly the same kind is evidence
-        close = [c for c in close if words(OWN_VERSION_RE, candidate_text(c)) == own_kind]
-    if close:
+    # a version of its own ("acoustic", "mix", "live"): only a candidate of exactly the same kind is evidence
+    if [c for c in close_candidates(item, rec, found) if c[0] not in not_for_b1]:
         return "B1"
-    if own_kind:
+    if own_kind_of(item, rec):
         return "C"
     if any(own and 0 < year_of(c[1]) < own for c in work_hits):
         return "W"
@@ -579,7 +599,7 @@ def version_notes(recording: dict, item=None) -> str:
     """Where a recording states that it is a version: its disambiguation and the notes in its title ("America (2020
     remastered)", "Rock Me Amadeus (The Gold mix - rough)") - the track's title when the lookup has none."""
     title = recording.get("title") or (item.get("title") if item is not None else "") or ""
-    return f"{title_version_part(title)} {recording.get('disambiguation') or ''}".strip()
+    return without_original(f"{title_version_part(title)} {recording.get('disambiguation') or ''}").strip()
 
 
 def acoustid_case(hits: list) -> tuple[str, str]:
@@ -841,7 +861,8 @@ def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, offi
 def own_is_version(item, own_rec: dict) -> bool:
     """Does the track call itself a remix/edit/mix/remaster? Then its source belongs linked at MusicBrainz
     ("remix of", "edit of") - never adopted over AcoustID."""
-    return bool(VERSION_WORDS_RE.search(f"{title_version_part(item.get('title') or '')} {version_notes(own_rec)}"))
+    title_notes = without_original(title_version_part(item.get("title") or ""))
+    return bool(VERSION_WORDS_RE.search(f"{title_notes} {version_notes(own_rec)}"))
 
 
 def needs_status_check(item) -> bool:
@@ -1329,23 +1350,17 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         """Recordings of the track's (first) artist with its base title (MusicBrainz search, 100 results), cached
         for the run. A failed search gives None, or raises LookupFailed with strict=True."""
         key = ((item.get("mb_artistid") or "").split(";")[0].strip(), base_title(item.get("title") or ""))
-        if key in self._searches:
-            return self._searches[key]
-        for attempt in range(3):  # MusicBrainz answers 503 when busy – wait and try again
-            try:
-                results = self._mb().search("recording", {"arid": key[0], "recording": key[1]}, limit=100)
+        if key not in self._searches:
+            try:  # beets' client already retries and keeps the rate limit: no extra waiting here
+                self._searches[key] = self._mb().search("recording", {"arid": key[0], "recording": key[1]},
+                                                        limit=100)
             except Exception as exc:  # noqa: BLE001 – one failed search must not end the list
-                if attempt == 2:
-                    self._log.warning("firstreleasedate: search for {0} failed: {1}",
-                                      f"{item.get('artist') or ''} - {item.get('title') or ''}", exc)
-                    if strict:
-                        raise LookupFailed(key[1]) from exc
-                else:
-                    time.sleep(10 * (attempt + 1))
-            else:
-                self._searches[key] = results
-                return results
-        return None
+                self._log.warning("firstreleasedate: search for {0} failed: {1}",
+                                  f"{item.get('artist') or ''} - {item.get('title') or ''}", exc)
+                self._searches[key] = None  # not asked again in this run (an overloaded server must not stall)
+        if self._searches[key] is None and strict:
+            raise LookupFailed(key[1])
+        return self._searches[key]
 
     def _isrc_hits(self, recording_id: str) -> tuple[dict, list[dict]]:
         """(recording with ISRCs, other recordings sharing one of its ISRCs). Raises LookupFailed when a request
@@ -1414,12 +1429,11 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         cache[recording_id, pages] = result
         return result
 
-    def _not_for_b1(self, item, found: list, extra: list = ()) -> tuple[set[str], set[str]]:
-        """Status check of the candidates that would make a B1 (earlier year, length ±2 s) and of `extra` ones:
-        (ids whose date only comes from a Bootleg/Promotion/Pseudo-Release, ids not checked because of the cap).
-        Both never make a B1. Raises LookupFailed when a request failed."""
-        own = year_of(item.get(DATE_FIELD))
-        check = [c for c in found if own and 0 < year_of(c.date) < own and c.diff is not None and c.diff <= 2]
+    def _not_for_b1(self, item, rec: dict, found: list, extra: list = ()) -> tuple[set[str], set[str]]:
+        """Status check of the candidates that could make a B1 (`close_candidates`: earlier year, length ±2 s, the
+        same kind) and of `extra` ones: (ids whose date only comes from a Bootleg/Promotion/Pseudo-Release, ids not
+        checked because of the cap). Both never make a B1. Raises LookupFailed when a request failed."""
+        check = list(close_candidates(item, rec, found))
         check += [c for c in extra if c.id not in {x.id for x in check}]
         doubtful, unchecked = set(), set()
         for number, candidate in enumerate(check):
@@ -1511,7 +1525,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             own = self._lookup(item.mb_trackid, strict=True) if unlinked else rec
             # AcoustID is optional evidence: not reachable means no F, never a failed check
             acoustid_hits = self._acoustid_evidence(item, results)
-            doubtful, unchecked = self._not_for_b1(item, found, [c for c, _ in acoustid_hits])
+            doubtful, unchecked = self._not_for_b1(item, rec, found, [c for c, _ in acoustid_hits])
         except LookupFailed:
             totals["failed"] += 1  # incomplete evidence: no class, the next run tries again
             return
@@ -1611,8 +1625,19 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 media = MediaFile(syspath(item.path))
                 tagged = [f for f in TAG_FIELDS if getattr(media, f, None)]
             except (UnreadableFileError, OSError) as exc:
+                # the database is cleaned anyway; the tags it had stay pending and are deleted on the next write
                 self._log.warning("firstreleasedate: {0} not readable: {1}", item.path, exc)
                 totals["errors"] += 1
+                if stored:
+                    totals["fields_removed"] += 1
+                    ui.print_(f"{item.artist} - {item.title}: fields {', '.join(stored)}; tags pending (file not "
+                              f"readable)")
+                    if not pretend:
+                        tags = {f for f in TAG_FIELDS if f in stored} | pending_tags(item)
+                        for field in stored:
+                            del item[field]
+                        set_pending_tags(item, tags)
+                        item.store()
                 continue
             if not stored and not tagged:
                 continue

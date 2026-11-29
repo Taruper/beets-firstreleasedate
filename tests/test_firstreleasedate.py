@@ -1047,7 +1047,7 @@ def test_status_checks_per_track_are_capped():
     item = Item(**{fr.DATE_FIELD: "2025"})
     found = [fr.Candidate(f"c{i}", "2000", 1, "") for i in range(8)]
     api = FakeAPI()
-    doubtful, unchecked = plugin_with(api)._not_for_b1(item, found)
+    doubtful, unchecked = plugin_with(api)._not_for_b1(item, {}, found)
     assert doubtful == set() and unchecked == {"c5", "c6", "c7"}
     assert len(api.calls) == fr.MAX_STATUS_CHECKS
 
@@ -1577,3 +1577,53 @@ def test_mbsync_leaves_relationship_originals_alone_when_not_suspect(lib):
     lib.add_album([item])
     mbsync(item, TrackInfo(title="t", track_id="r", release_track_id="rt", **{fr.DATE_FIELD: "2007"}))
     assert item[fr.ORIG_DATE_FIELD] == "1980"
+
+
+# review fixes: "Original Mix", status checks, failed searches, --remove on unreadable files
+
+def test_original_mix_is_no_version():
+    assert not fr.own_is_version(Item(title="Klin (Original Mix)"), {"title": "Klin (Original Mix)"})
+    assert fr.own_is_version(Item(title="Klin (Dub Mix)"), {})
+    plugin = plugin_with(FakeAPI(recordings={"rec": {"title": "Klin (Original Mix)", "first_release_date": "2020"}}),
+                         follow_versions="all")
+    assert plugin.original_fields({"mb_trackid": "rec", "title": "Klin (Original Mix)", fr.DATE_FIELD: "2020"}) == {}
+    item = Item(title="Klin (Original Version)", **{fr.DATE_FIELD: "2020"})
+    assert fr.evidence_class(item, {}, [], [fr.Candidate("x", "2009", 1, "", "Klin ")], False) == "B1"  # not C
+
+
+def test_status_checks_skip_candidates_of_another_kind():
+    # an acoustic track: the electric candidates are no B1 anyway - no release browse is spent on them
+    item = Item(title="Nemur (acoustic)", **{fr.DATE_FIELD: "2020"})
+    found = [fr.Candidate(f"electric{i}", "2009", 1, "", "Nemur ") for i in range(6)]
+    found.append(fr.Candidate("acoustic", "2010", 0, "", "Nemur (acoustic) "))
+    api = FakeAPI()
+    doubtful, unchecked = plugin_with(api)._not_for_b1(item, {}, found)
+    assert api.calls == [("release", "acoustic", 0)] and unchecked == set()
+
+
+def test_failed_searches_are_cached_and_not_waited_for(monkeypatch):
+    monkeypatch.setattr(fr.time, "sleep", lambda s: pytest.fail("extra waiting"))
+
+    class SearchDown(FakeAPI):
+        def search(self, entity, filters, limit=None):
+            self.calls.append(("search", filters.get("recording")))
+            raise OSError("503")
+
+    api = SearchDown()
+    plugin = plugin_with(api)
+    item = Item(title="Song", artist="Artist", mb_artistid="artist")
+    assert plugin._search(item) is None
+    with pytest.raises(fr.LookupFailed):
+        plugin._search(item, strict=True)
+    assert api.calls == [("search", "Song")]  # asked once in this run
+
+
+def test_remove_cleans_the_database_even_when_the_file_is_missing(lib, tmp_path, capsys):
+    item = compilation_track(lib, path=os.fsencode(str(tmp_path / "gone.flac")),
+                             **{fr.ORIG_DATE_FIELD: "1990", fr.ORIG_ID_FIELD: "src"})
+    totals = plugin_with().remove(lib, [], pretend=False)
+    stored = lib.get_item(item.id)
+    assert totals["errors"] == 1 and totals["fields_removed"] == 1
+    assert not any(f in stored.keys() for f in fr.STORED_FIELDS)
+    assert fr.pending_tags(stored) == {fr.DATE_FIELD, fr.ORIG_DATE_FIELD}  # deleted on the next successful write
+    assert "tags pending (file not readable)" in capsys.readouterr().out
