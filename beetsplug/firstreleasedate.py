@@ -25,7 +25,11 @@ recording itself stays untouched:
     mb_original_recordingid                          MBID of that recording
     file tag ORIGINAL_RECORDING_FIRSTRELEASEDATE      (only written when such a link exists)
     recording_version_unlinked = 1                   the recording calls itself a remix/edit/remaster (MusicBrainz
-                                                     disambiguation) but has no such link yet → MusicBrainz work list
+                                                     disambiguation or title notes) but has no such link yet →
+                                                     MusicBrainz work list
+    original_recording_source = acoustid             only with `acoustid: adopt`: the original date was adopted from
+                                                     an earlier recording of the same audio (shared AcoustID), not
+                                                     taken over a MusicBrainz relationship (see below)
 
 The deprecated "first track release" relationship is NOT followed for the date: it links two entries of the same,
 identical recording that should be merged at MusicBrainz. It only shows up in the work list (class M); once the
@@ -43,6 +47,18 @@ Config (defaults):
     firstreleasedate:
         follow_versions: compilations   # compilations | all | no – one extra MusicBrainz request per track
         max_work_recordings: 200        # --candidates: scan at most this many recordings of a work (0 = no limit)
+        acoustid: list                  # list | adopt | off - key-free AcoustID evidence (never required)
+
+AcoustID (`track/list_by_mbid`: no API key, no fingerprint, at most 1 request/s, any failure = no evidence):
+    list   (default) --candidates shows a shared AcoustID between a doubtful track and an earlier recording of the
+           same artist and title as evidence (class F)
+    adopt  also, on import and `beet firstreleasedate`, for SUSPECT tracks only: stores the earlier recording's date
+           as original (source "acoustid") when two independent signals agree - the same audio (shared AcoustID) and
+           the same song by name (exactly the same artists and title, the same version words) - its date comes from
+           an Official release, is at least a calendar year earlier, and all such candidates agree on the year.
+           Listed as class FA ("merge/link at MusicBrainz"); recomputed on every refresh, kept when MusicBrainz or
+           AcoustID cannot be asked.
+    off    never asks AcoustID
 
 Plausibility (never "corrects" anything, only drops impossible values and marks doubtful ones):
     * no date at MusicBrainz           → fields stay empty (player falls back to the album's original date)
@@ -71,7 +87,8 @@ Commands
                                          with evidence for an earlier, unmerged recording (same ISRC; same title and
                                          artist; same work and artist), deprecated duplicate links to merge, and dates
                                          that only come from a Bootleg/Promotion/Pseudo-Release; for every track an
-                                         ISRC assigned earlier than the stored first release (class I, no network).
+                                         ISRC assigned earlier than the stored first release (class I, no network);
+                                         a shared AcoustID (class F) and dates adopted via AcoustID (class FA).
 How it gets the data: event `mb_track_extract` (raw recording data, import + mbsync), checks in `albuminfo_received`,
 version links on `import_task_apply` (after the match is chosen – never for every search candidate), re-applied in an
 import stage after beets' re-import bookkeeping; `album_matched` with library items (mbsync) drops values the new
@@ -162,9 +179,9 @@ def original_is_earlier(own_value, original_value) -> bool:
 
 
 def drop_invalid_original(values: dict) -> bool:
-    """Guard: remove the original date (and its recording id and source) from `values` (field -> value, None = remove) when it
-    is not strictly earlier than the recording's own date - players show the original first, so such a value would
-    show a wrong song year. Returns whether something was dropped."""
+    """Guard: remove the original date (and its recording id and source) from `values` (field -> value, None =
+    remove) when it is not strictly earlier than the recording's own date - players show the original first, so such
+    a value would show a wrong song year. Returns whether something was dropped."""
     if values.get(ORIG_DATE_FIELD) and not original_is_earlier(values.get(DATE_FIELD), values[ORIG_DATE_FIELD]):
         values.update(dict.fromkeys(ORIG_LINK_FIELDS))
         return True
@@ -317,7 +334,6 @@ class AcoustIDClient:
         self._cache: dict[str, frozenset[str]] = {}
         self._last = None  # time.monotonic() when the last request ended
         self.failures = 0
-        self.requests = 0
 
     def _http_get(self, url, **kwargs):
         if self._get is not None:
@@ -343,7 +359,6 @@ class AcoustIDClient:
             chunk = missing[start:start + ACOUSTID_BATCH]
             self._wait()
             try:
-                self.requests += 1
                 response = self._http_get(
                     ACOUSTID_URL, params=[("format", "json"), ("batch", "1"), *(("mbid", m) for m in chunk)],
                     timeout=self._timeout, headers={"User-Agent": ACOUSTID_USER_AGENT})
@@ -469,6 +484,8 @@ class Candidate(NamedTuple):
 
 def candidate_text(candidate) -> str:
     return candidate[4] if len(candidate) > 4 else ""
+
+
 LENGTH_TOLERANCE = 5  # seconds – remasters/edits of the same recording differ by a second or two
 VERSION_LENGTH_TOLERANCE = 15  # a remix may be a little longer or shorter than its source
 # a different performance or product – never a merge target (MusicBrainz Style/Recording: "different performances …
@@ -704,12 +721,12 @@ def release_date(release: dict) -> tuple[int, int, int] | None:
     return min(dates, key=_sort_key) if dates else None
 
 
-def _status(release: dict) -> str:
+def status_of(release: dict) -> str:
     return str(release.get("status") or "").lower()
 
 
 def _dated(releases: list[dict]) -> list[tuple[tuple[int, int, int], dict]]:
-    return [(d, r) for r in releases or [] if (d := release_date(r)) and _status(r) not in NOT_COUNTED_STATUSES]
+    return [(d, r) for r in releases or [] if (d := release_date(r)) and status_of(r) not in NOT_COUNTED_STATUSES]
 
 
 def earliest_releases(first_release_date, releases: list[dict]) -> list[dict] | None:
@@ -730,9 +747,9 @@ def status_hint(first_release_date, releases: list[dict]) -> tuple[list[dict], s
     → (those earliest releases, earliest date of the other releases or None); None when not, or when the releases
     given do not explain the date (incomplete list, data changed since)."""
     earliest = earliest_releases(first_release_date, releases)
-    if not earliest or not all(_status(r) in DOUBTFUL_STATUSES for r in earliest):
+    if not earliest or not all(status_of(r) in DOUBTFUL_STATUSES for r in earliest):
         return None
-    others = [d for d, r in _dated(releases) if _status(r) not in DOUBTFUL_STATUSES]
+    others = [d for d, r in _dated(releases) if status_of(r) not in DOUBTFUL_STATUSES]
     return earliest, format_date(min(others, key=_sort_key)) if others else None
 
 
@@ -744,7 +761,7 @@ def official_first_release(first_release_date, releases: list[dict] | None) -> b
     earliest = earliest_releases(first_release_date, releases)
     if earliest is None:
         return None
-    return any(_status(r) == "official" for r in earliest)
+    return any(status_of(r) == "official" for r in earliest)
 
 
 # words that make a recording another version of a song for the AcoustID adoption: a candidate is only adopted when
@@ -975,7 +992,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         text = str(value).strip().lower()
         if text in ("off", "no", "false", "0", "none", ""):
             return "off"
-        if text in ("list", "adopt"):
+        if text in ACOUSTID_MODES:
             return text
         if text not in ("yes", "true", "1", "on") and not self._mode_warned:
             self._mode_warned = True
@@ -1225,8 +1242,9 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         totals["tracks"] += 1
         # the item as it will be after this refresh (what the original and the AcoustID rules look at)
         probe = {"mb_trackid": item.mb_trackid, "comp": item.comp, "albumtypes": item.get("albumtypes"),
-                 "title": item.title, "artist": item.artist, "mb_artistid": item.mb_artistid, "mb_artistids": item.get("mb_artistids"),
-                 "length": item.length, DATE_FIELD: new.get(DATE_FIELD), SUSPECT_FIELD: new.get(SUSPECT_FIELD)}
+                 "title": item.title, "artist": item.artist, "mb_artistid": item.mb_artistid,
+                 "mb_artistids": item.get("mb_artistids"), "length": item.length,
+                 DATE_FIELD: new.get(DATE_FIELD), SUSPECT_FIELD: new.get(SUSPECT_FIELD)}
         try:
             new = {**new, **self.original_fields(probe)}
         except LookupFailed:
@@ -1419,7 +1437,9 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         * every track: an ISRC assigned in an earlier year than the stored first release (class I, no request).
         * compilation tracks only known from this compilation + unlinked remixes, sorted by evidence. Without
           evidence of an earlier version a track is counted, not listed: most of them really came out first on that
-          compilation (new songs, soundtracks, covers, exclusive remixes).
+          compilation (new songs, soundtracks, covers, exclusive remixes). With `acoustid` not off, earlier
+          recordings of the same artist and title are compared by AcoustID (class F).
+        * dates adopted via AcoustID (`acoustid: adopt`, class FA) - to be merged or linked at MusicBrainz.
         * recordings linked to an earlier copy with a deprecated relationship (merge at MusicBrainz) - checked for
           tracks with a stored source and for the tracks whose version links are followed (`follow_versions`).
         * dates that only come from a Bootleg / Promotion / Pseudo-Release (tracks older than their album; with
