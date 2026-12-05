@@ -65,6 +65,8 @@ firstreleasedate:
 * **`acoustid`** – key-free AcoustID evidence. `list`: shown in the work list only. `adopt` (opt-in): give a
   suspect track an earlier date when the same audio and the same song by name agree. `off`: never ask. See [AcoustID](docs/acoustid.md).
 * **`max_work_recordings`** – work list only: read at most this many recordings of a work (`0` = all).
+* **`retry_pause`** (default `30`) – seconds before tracks whose lookup failed because MusicBrainz was not
+  reachable are asked once more at the end of their album.
 
 Details: [Usage and options](docs/usage.md).
 
@@ -98,6 +100,13 @@ beet firstreleasedate --remove
 
 Run `beet firstreleasedate` after `mbsync`, too: `mbsync` does not follow remix/edit links.
 
+MusicBrainz down or overloaded? Tracks it could not answer are retried once and otherwise marked
+`recording_first_release_pending` (database only) - never treated as "no date". Later:
+
+```sh
+beet firstreleasedate --pending
+```
+
 A path format or smart playlist template that prefers the source of a remix: [Examples](docs/usage.md#examples).
 
 ## What it stores
@@ -108,6 +117,8 @@ A path format or smart playlist template that prefers the source of a remix: [Ex
   remix, edit or remaster linked to an earlier recording, or a date adopted via AcoustID.
 * `recording_first_release_suspect` – `1` on a compilation when the date is not earlier than the compilation
   itself. Often a duplicate recording that is not merged at MusicBrainz yet.
+* `recording_first_release_pending` (+ `_reason`) – `1` while a lookup failed because MusicBrainz was not reachable;
+  database only, removed by the next successful run. See [Pending tracks](docs/usage.md#pending-tracks).
 
 All fields: [How it works](docs/how-it-works.md#what-it-stores).
 

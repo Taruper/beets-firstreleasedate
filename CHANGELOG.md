@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Pending tracks: when a lookup fails because MusicBrainz is not reachable (connection error, timeout, HTTP 429 or
+  5xx, also after the retries of beets' own client - never "not found" or an unexpected answer), the track is no
+  longer left silently without a date. On import and in `beet firstreleasedate` the failed tracks of an album (and
+  the failed singletons) are asked once more at the end of the album after `retry_pause` seconds; a track that still
+  fails keeps all stored values and gets the database-only flexible fields `recording_first_release_pending = 1` and
+  `recording_first_release_pending_reason` (e.g. `MusicBrainz HTTP 503`). They are never written into files and
+  are removed by the next run that decides the track (with a date, or definitely without one). With
+  `acoustid: adopt`, an AcoustID outage during the adoption step counts as well (`AcoustID HTTP 503`).
+- New option `retry_pause` (default `30` seconds, `0` retries at once).
+- `beet firstreleasedate --pending`: shorthand for the query `recording_first_release_pending:1`.
+- `beet firstreleasedate`: summary counter `pending` (always shown) and a last line such as `3 tracks still pending
+  (MusicBrainz unreachable) - run again later: beet firstreleasedate --pending`; the import logs the same warning.
+
+### Changed
+
+- `beet firstreleasedate`: a query for track fields (`title:...`, `recording_first_release_pending:1`) now refreshes
+  the matching tracks of albums (only those tracks); before, it only reached singletons. Album queries are
+  unchanged.
+- `beet firstreleasedate`: a release (or singleton recording) lookup that failed because MusicBrainz was not
+  reachable is retried once after `retry_pause` and no longer reported as "release ... not found"; the plugin asks
+  beets' metadata source plugin directly for this (and sends `albuminfo_received` / `trackinfo_received` itself,
+  as beets does).
+
 ## [0.3.0] - 2026-11-29
 
 ### Added
