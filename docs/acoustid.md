@@ -48,7 +48,9 @@ firstreleasedate:
 
 ## The adoption rule: two independent signals
 
-A date is only adopted when the same audio (a shared AcoustID track id) **and** the same song by name (exactly the
+A date is only adopted when the same audio (a shared AcoustID track id - or, since v0.5.0, a shared **ISRC**: the
+track's `isrc` field or its recording's ISRCs against the ISRCs MusicBrainz returns with each search result; no extra
+request) **and** the same song by name (exactly the
 same artist MBIDs, the same title including the notes in brackets) point at the same earlier recording - and all of
 these hold:
 
@@ -70,6 +72,11 @@ these hold:
   recordings outside the candidates: a "Song (From the film X)" from an earlier year with the same audio means the
   date to adopt is not the first release. When dates within that year differ or may be earlier ("1990" next to
   1990-05-01), only the year is adopted.
+
+Everything said here about "sharing the AcoustID" holds for a shared ISRC the same way: an earlier single that carries
+the album track's ISRC can be adopted from (stored as `original_recording_source = isrc`; `acoustid` wins when both
+are shared), and another version that reuses the ISRC (a remaster, a live take) blocks the adoption like a shared
+fingerprint would. An adopted date of January 1st is adopted as its year only.
 
 ### The conflict search
 

@@ -2645,3 +2645,85 @@ def test_an_unexpected_release_answer_is_neither_pending_nor_not_found(lib, hept
     assert source.calls == 1 and sleeps == [] and totals["pending"] == 0
     stored = lib.get_item(item.id)
     assert int(stored[fr.RETRY_FIELD]) == 1 and stored[fr.DATE_FIELD] == "2025"
+
+
+# v0.5.0: a date of which only the year is known is never written as a day date
+
+@pytest.mark.parametrize("date, stored", [
+    ((2010, 1, 1), (2010, 0, 0)), ((2010, 7, 23), (2010, 7, 23)), ((2010, 1, 2), (2010, 1, 2)),
+    ((2010, 1, 0), (2010, 1, 0)), ((2010, 0, 0), (2010, 0, 0)),
+])
+def test_january_first_is_stored_as_the_year(date, stored):
+    assert fr.stored_date(date) == stored
+
+
+def test_extract_writes_a_january_first_placeholder_as_the_year():
+    # Katy Perry "Teenage Dream" (8cf81f4a): 2010-01-01 from a withdrawn compilation - the first Official release is
+    # 2010-07-23; the year is right, the day was never known
+    assert fr.FirstReleaseDatePlugin.extract({"first_release_date": "2010-01-01"}) == {fr.DATE_FIELD: "2010"}
+    assert fr.FirstReleaseDatePlugin.extract({"first_release_date": "2010-07-23"}) == {fr.DATE_FIELD: "2010-07-23"}
+
+
+def test_an_adopted_january_first_is_adopted_as_the_year():
+    old = search_rec("old", "1995-01-01")
+    assert own_and(old, old=["t"]) == ("adopt", "old", "1995")
+
+
+# v0.5.0: an earlier recording sharing an ISRC is the same audio, like a shared AcoustID
+
+ISRC_1995 = "JMA019500001"
+
+
+def test_isrc_codes_normalise_and_drop_malformed_codes():
+    assert fr.isrc_codes("jm-a01-95-00001; GBAYE0601498/xx") == {ISRC_1995, "GBAYE0601498"}
+    assert fr.isrc_codes(["GBAYE0601498", None, ""]) == {"GBAYE0601498"}
+    assert fr.isrc_codes(None) == frozenset()
+
+
+def test_shared_isrc_adopts_when_the_track_has_no_acoustid():
+    item = adopt_item(mb_trackid="own", title="Song", length=200.0, isrc=ISRC_1995)
+    old = {**search_rec("old", "1995-06-01"), "isrcs": [ISRC_1995]}
+    assert fr.adoption_choice(item, {}, [old], acoustids(), always(True)) == ("adopt", "old", "1995-06-01")
+    assert fr.audio_link(item, {}, old, acoustids()) == "isrc"
+    other = {**search_rec("other", "1995-06-01"), "isrcs": ["GBAYE0601498"]}
+    assert fr.adoption_choice(item, {}, [other], acoustids(), always(True))[0] == "no"
+    assert fr.adoption_choice(adopt_item(mb_trackid="own", title="Song", length=200.0), {}, [old], acoustids(),
+                              always(True)) == ("no", None, "no shared AcoustID: the track has none (and no ISRC)")
+
+
+def test_isrc_of_the_own_recording_counts_too_and_acoustid_is_named_first():
+    item = adopt_item(mb_trackid="own", title="Song", length=200.0)
+    old = {**search_rec("old", "1995"), "isrcs": [ISRC_1995]}
+    assert fr.audio_link(item, {"isrcs": [ISRC_1995]}, old, acoustids()) == "isrc"
+    assert fr.audio_link(item, {"isrcs": [ISRC_1995]}, old, acoustids(own=["t"], old=["t"])) == "acoustid"
+
+
+def test_shared_isrc_keeps_every_other_rule():
+    item = adopt_item(mb_trackid="own", title="Song", length=200.0, isrc=ISRC_1995)
+    short = {**search_rec("old", "1995", length=150000), "isrcs": [ISRC_1995]}
+    assert fr.adoption_choice(item, {}, [short], acoustids(), always(True))[0] == "no"  # other length
+    old = {**search_rec("old", "1995"), "isrcs": [ISRC_1995]}
+    assert fr.adoption_choice(item, {}, [old], acoustids(), always(False))[0] == "no"  # not Official
+    live = {**search_rec("live", "1990", title="Song (live)"), "isrcs": [ISRC_1995]}
+    # a live take reusing the ISRC is conflicting evidence, as with a shared AcoustID
+    assert fr.adoption_choice(item, {}, [old], acoustids(), always(True), [old, live])[0] == "no"
+    unlinked_live = {**live, "isrcs": []}
+    assert fr.adoption_choice(item, {}, [old], acoustids(), always(True), [old, unlinked_live])[0] == "adopt"
+
+
+def test_original_fields_adopt_via_isrc_marks_the_source():
+    api = heptones_api()
+    api.searches[YGB][1]["isrcs"] = [ISRC_1995]
+    plugin = plugin_with(api, acoustid=acoustid_server({}), acoustid_mode="adopt", follow_versions="all")
+    adopted = {**ADOPTED, fr.ORIG_SOURCE_FIELD: "isrc"}
+    assert plugin.original_fields(adopt_item(isrc=ISRC_1995)) == adopted
+    assert plugin.original_fields(adopt_item(isrc=ISRC_1995, **adopted)) == adopted  # no flip-flop
+
+
+def test_january_first_in_the_compilation_year_counts_as_doubtful():
+    # 2010-01-01 used to look earlier than a compilation from 2010-06; as the year only, it may be the same
+    info = album("2010-01-01", year=2010, original=2010, va=True)
+    info.update({"month": 6, "day": 1, "original_month": 6, "original_day": 1})
+    fr.check_album(info)
+    assert fields(info.tracks[0])[fr.DATE_FIELD] == "2010"
+    assert fields(info.tracks[0])[fr.SUSPECT_FIELD] == 1

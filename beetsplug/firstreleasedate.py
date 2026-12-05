@@ -27,9 +27,13 @@ recording itself stays untouched:
     recording_version_unlinked = 1                   the recording calls itself a remix/edit/remaster (MusicBrainz
                                                      disambiguation or title notes) but has no such link yet →
                                                      MusicBrainz work list
-    original_recording_source = acoustid             only with `acoustid: adopt`: the original date was adopted from
-                                                     an earlier recording of the same audio (shared AcoustID), not
-                                                     taken over a MusicBrainz relationship (see below)
+    original_recording_source = acoustid / isrc      only with `acoustid: adopt`: the original date was adopted from
+                                                     an earlier recording of the same audio (shared AcoustID; since
+                                                     v0.5.0 also a shared ISRC), not taken over a MusicBrainz
+                                                     relationship (see below)
+
+A date of January 1st is stored as its year only (v0.5.0, `stored_date`): MusicBrainz editors use YYYY-01-01 as a
+placeholder for "only the year is known", and a day is never invented.
 
 The deprecated "first track release" relationship is NOT followed for the date: it links two entries of the same,
 identical recording that should be merged at MusicBrainz. It only shows up in the work list (class M); once the
@@ -136,6 +140,10 @@ UNLINKED_FIELD = "recording_version_unlinked"
 # absent for originals found over a MusicBrainz relationship
 ORIG_SOURCE_FIELD = "original_recording_source"
 ACOUSTID_SOURCE = "acoustid"
+# v0.5.0: an earlier recording sharing an ISRC with the track (and none sharing an AcoustID) - the same audio by its
+# registration code; every other adoption rule is the same as for AcoustID (adoption_choice)
+ISRC_SOURCE = "isrc"
+ADOPTED_SOURCES = frozenset({ACOUSTID_SOURCE, ISRC_SOURCE})
 ORIG_LINK_FIELDS = (ORIG_DATE_FIELD, ORIG_ID_FIELD, ORIG_SOURCE_FIELD)  # always set and removed together
 ORIG_FIELDS = (*ORIG_LINK_FIELDS, UNLINKED_FIELD)
 STORED_FIELDS = (DATE_FIELD, SUSPECT_FIELD, *ORIG_FIELDS)
@@ -207,7 +215,7 @@ def original_allowed(own_value, original_value, source=None) -> bool:
     date adopted via AcoustID (`source` "acoustid") must also lie in an earlier calendar year."""
     if not original_is_earlier(own_value, original_value):
         return False
-    return source != ACOUSTID_SOURCE or 0 < year_of(original_value) < year_of(own_value)
+    return source not in ADOPTED_SOURCES or 0 < year_of(original_value) < year_of(own_value)
 
 
 def drop_invalid_original(values: dict) -> bool:
@@ -274,6 +282,14 @@ def isrc_year(isrc) -> int | None:
     yy = int(match.group(1))
     year = 1900 + yy if yy > ISRC_CENTURY_PIVOT else 2000 + yy
     return year if year <= datetime.date.today().year else None
+
+
+def isrc_codes(value) -> frozenset[str]:
+    """The well-formed ISRCs in a beets `isrc` field (several separated by ';', ',' or '/') or a MusicBrainz
+    `isrcs` list, normalised (upper case, no spaces or dashes)."""
+    codes = value if isinstance(value, (list, tuple, set, frozenset)) else re.split(r"[;,/]", str(value or ""))
+    found = (re.sub(r"[\s-]", "", str(code or "")).upper() for code in codes)
+    return frozenset(code for code in found if ISRC_RE.fullmatch(code))
 
 
 def earlier_isrcs(item) -> list[tuple[int, str]]:
@@ -539,6 +555,17 @@ class YearType(types.Integer):
         return str(value) if value else ""
 
 
+def stored_date(date: tuple[int, int, int]) -> tuple[int, int, int]:
+    """The precision a date is STORED with (v0.5.0): January 1st counts as "only the year is known".
+
+    MusicBrainz editors enter YYYY-01-01 as a placeholder for a year-only date, and it then becomes a recording's
+    first release date (Katy Perry "Teenage Dream": 2010-01-01 from a withdrawn "Now: The Hits of Summer 2011"; the
+    first Official release is 2010-07-23). A day is never invented: such a date is stored and written as "2010" -
+    the year stays right, players sort it like any year-only date. Displays (work list) keep the exact value."""
+    year, month, day = date
+    return (year, 0, 0) if (month, day) == (1, 1) else date
+
+
 def format_date(date: tuple[int, int, int]) -> str:
     year, month, day = date
     return f"{year:04d}" + (f"-{month:02d}" if month else "") + (f"-{day:02d}" if month and day else "")
@@ -586,7 +613,7 @@ def find_original(lookup, recording_id: str, own) -> tuple[str, str] | None:
         queue = nxt
     if best is None or earlier_or_same(own, best[1]):
         return None
-    return best[0], format_date(best[1])
+    return best[0], format_date(stored_date(best[1]))
 
 
 def is_compilation(item) -> bool:
@@ -1029,12 +1056,26 @@ ADOPT, NO, UNKNOWN = "adopt", "no", "unknown"
 DEFINITE = ("conflict:", "no shared AcoustID:")  # "no" reasons that more search results could not change
 
 
+def audio_link(item, own_rec: dict, rec: dict, acoustids: dict) -> str | None:
+    """How a recording is the same audio as the track: ACOUSTID_SOURCE (a shared AcoustID track id - checked first),
+    ISRC_SOURCE (v0.5.0: a shared ISRC - the track's beets field `isrc` or its recording's `isrcs` against the
+    recording's `isrcs` from the search results) or None."""
+    own_ids = acoustids.get(item.get("mb_trackid")) or frozenset()
+    if own_ids & (acoustids.get(rec.get("id")) or frozenset()):
+        return ACOUSTID_SOURCE
+    own_isrcs = isrc_codes(item.get("isrc")) | isrc_codes(own_rec.get("isrcs"))
+    if own_isrcs & isrc_codes(rec.get("isrcs")):
+        return ISRC_SOURCE
+    return None
+
+
 def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, official,
                     related: list[dict] | tuple = ()) -> tuple[str, str | None, str]:
     """Is an earlier recording's date adopted for a doubtful track? → ("adopt", recording id, date), ("no", None,
     reason) or ("unknown", None, reason) - unknown keeps what is stored, "no" removes it.
 
-    Two independent signals are required - the same audio (a shared AcoustID track id) AND the same song by name
+    Two independent signals are required - the same audio (a shared AcoustID track id or, since v0.5.0, a shared
+    ISRC: `audio_link`; "the AcoustID" below means either) AND the same song by name
     (exactly the same artists and title, `adoption_pool`) - plus, for every recording sharing an AcoustID with the
     track - in the pool and in `related` (all recordings of the same artists and base title, any year or title notes,
     see adoption_related) - any other outcome is conflicting evidence, nothing is adopted:
@@ -1047,18 +1088,18 @@ def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, offi
       (bootleg-only, other length, other title notes such as "(From the film X)", other artists) is from an earlier
       year. When dates within that year differ or may be earlier ("1990" vs 1990-05-01), only the year is adopted.
     `acoustids`: {recording id: AcoustID track ids} for the track and the pool."""
-    own_ids = acoustids.get(item.get("mb_trackid")) or frozenset()
-    if not own_ids:
-        return NO, None, "no shared AcoustID: the track has none"
-    shared = [rec for rec in pool if own_ids & (acoustids.get(rec["id"]) or frozenset())]
+    if not (acoustids.get(item.get("mb_trackid")) or isrc_codes(item.get("isrc"))
+            or isrc_codes(own_rec.get("isrcs"))):
+        return NO, None, "no shared AcoustID: the track has none (and no ISRC)"
+    shared = [rec for rec in pool if audio_link(item, own_rec, rec, acoustids)]
     if not shared:
-        return NO, None, "no shared AcoustID: no earlier recording shares one"
+        return NO, None, "no shared AcoustID: no earlier recording shares one (nor an ISRC)"
     own_words = words(DIFFERENT_VERSION_RE, f"{item.get('title') or ''} {own_rec.get('disambiguation') or ''}")
     own_disambiguation = normalised(own_rec.get("disambiguation"))
     pool_ids = {rec["id"] for rec in shared}
     others_sharing = [rec for rec in related
                       if rec.get("id") not in pool_ids and rec.get("id") != item.get("mb_trackid")
-                      and own_ids & (acoustids.get(rec["id"]) or frozenset())]
+                      and audio_link(item, own_rec, rec, acoustids)]
     for rec in [*shared, *others_sharing]:
         if (normalised(rec.get("disambiguation")) != own_disambiguation or own_words
                 != words(DIFFERENT_VERSION_RE, f"{rec.get('title') or ''} {rec.get('disambiguation') or ''}")):
@@ -1089,7 +1130,7 @@ def adoption_choice(item, own_rec: dict, pool: list[dict], acoustids: dict, offi
         if date[0] < best_date[0]:
             return NO, None, f"conflict: {rec['id']} shares the AcoustID, is earlier and does not qualify"
         year_only = True  # the same year, maybe earlier in it ("1990" vs 1990-05-01): only the year is certain
-    dates = {format_date(parse_date(r["first_release_date"])) for r in qualifying}
+    dates = {format_date(stored_date(parse_date(r["first_release_date"]))) for r in qualifying}
     return ADOPT, best["id"], dates.pop() if len(dates) == 1 and not year_only else str(best_date[0])
 
 
@@ -1177,7 +1218,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         date = parse_date((data or {}).get("first_release_date"))
         if date is None:
             return {}
-        return {DATE_FIELD: format_date(date)}
+        return {DATE_FIELD: format_date(stored_date(date))}
 
     def checked(self, info) -> None:
         try:
@@ -1385,8 +1426,9 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             raise AdoptionUnknown(str(exc)) from exc
 
     def acoustid_fields(self, item) -> dict:
-        """`acoustid: adopt`: {original date, its recording id, source "acoustid"} for a doubtful (suspect) track
-        when an earlier recording of the same artist and title shares an AcoustID with it and passes every rule of
+        """`acoustid: adopt`: {original date, its recording id, source "acoustid" or "isrc"} for a doubtful (suspect)
+        track when an earlier recording of the same artist and title shares an AcoustID (or an ISRC) with it and
+        passes every rule of
         `adoption_choice`; else {}. MusicBrainz' own date field stays untouched.
 
         Costs (adopt only, suspect tracks only): the track's recording lookup (cached from follow_versions), one to
@@ -1408,7 +1450,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             return {}
         results, complete = self._adoption_search(item)
         results = list(results)
-        stored = item.get(ORIG_ID_FIELD) if item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE else None
+        stored = item.get(ORIG_ID_FIELD) if item.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES else None
         if stored and stored not in {rec.get("id") for rec in results}:
             source = self._credited_recording(stored)  # never drop a value only because a search missed it
             if source is not None:  # None: deleted at MusicBrainz - a definite answer
@@ -1424,8 +1466,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             acoustids = self._acoustid_tracks([item.get("mb_trackid"), *(rec["id"] for rec in pool)])
             if acoustids is None:
                 raise AdoptionUnknown("AcoustID")
-            own_ids = acoustids.get(item.get("mb_trackid")) or frozenset()
-            if not any(own_ids & (acoustids.get(rec["id"]) or frozenset()) for rec in pool):
+            if not any(audio_link(item, own_rec, rec, acoustids) for rec in pool):
                 return {}
             raise AdoptionUnknown(f"{len(related)} recordings with the same title - not decided")
         acoustids = self._acoustid_tracks([item.get("mb_trackid"), *(rec["id"] for rec in related)])
@@ -1440,7 +1481,9 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             raise AdoptionUnknown(info)
         if verdict != ADOPT:
             return {}
-        return {ORIG_DATE_FIELD: info, ORIG_ID_FIELD: rid, ORIG_SOURCE_FIELD: ACOUSTID_SOURCE}
+        adopted = next((rec for rec in pool if rec["id"] == rid), {"id": rid})
+        return {ORIG_DATE_FIELD: info, ORIG_ID_FIELD: rid,
+                ORIG_SOURCE_FIELD: audio_link(item, own_rec, adopted, acoustids) or ACOUSTID_SOURCE}
 
     def _credited_recording(self, recording_id: str) -> dict | None:
         """A recording with its artist credits (to check a stored adoption source the search did not return). A
@@ -1548,7 +1591,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         """The item as `original_fields` should see it on a re-import: beets copies the old flexible fields back only
         after this event (when the items are added), so the adoption source stored for the same recording in the
         library row with this path is looked up here - otherwise a search that misses it would remove it."""
-        if item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE or not getattr(session, "lib", None) or not item.get("path"):
+        if item.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES or not getattr(session, "lib", None) or not item.get("path"):
             return item
         try:
             from beets.dbcore.query import PathQuery
@@ -1556,11 +1599,11 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             rows = list(session.lib.items(query=PathQuery("path", item.path)))
         except Exception:  # noqa: BLE001 – only a help for the decision, never a reason to fail
             return item
-        old = next((row for row in rows if row.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE and row.get(ORIG_ID_FIELD)
+        old = next((row for row in rows if row.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES and row.get(ORIG_ID_FIELD)
                     and row.get("mb_trackid") == item.get("mb_trackid")), None)
         if old is None:
             return item
-        return Overlay(item, {ORIG_ID_FIELD: old[ORIG_ID_FIELD], ORIG_SOURCE_FIELD: ACOUSTID_SOURCE})
+        return Overlay(item, {ORIG_ID_FIELD: old[ORIG_ID_FIELD], ORIG_SOURCE_FIELD: old[ORIG_SOURCE_FIELD]})
 
     def reapply(self, session, task) -> None:
         """Import stage (after beets applied the match and added the items, before files are moved and written):
@@ -1591,7 +1634,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         the track suspect; after "adoption" MusicBrainz has answered "no relationship", so a relationship-based
         original (one with a source recording id) goes, a value of unknown origin (a tag read from the file, no id in
         the database) stays as with "lookup"."""
-        if item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE:
+        if item.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES:
             return bool(item.get(SUSPECT_FIELD)) and not any(
                 (old.get("mb_trackid") or "") != (item.get("mb_trackid") or "") for old in before)
         return kept == "lookup" or not item.get(ORIG_ID_FIELD)
@@ -1628,7 +1671,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 if item.get(ORIG_DATE_FIELD) and not original_allowed(track.get(DATE_FIELD), item.get(ORIG_DATE_FIELD),
                                                                       item.get(ORIG_SOURCE_FIELD)):
                     self._remove(item, ORIG_LINK_FIELDS)
-                elif item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE and (
+                elif item.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES and (
                         not track.get(SUSPECT_FIELD) or (track.get("track_id") or item.get("mb_trackid"))
                         != item.get("mb_trackid")):
                     # an adopted date rests on a doubtful date of exactly this recording: the new data no longer
@@ -1885,7 +1928,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             # suspect), and so is an original of unknown origin (no source recording id, e.g. read from the file);
             # a relationship-based original follows MusicBrainz' answer - the same rule as on import (_may_keep)
             failed = True
-            if item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE:
+            if item.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES:
                 keep = bool(new.get(SUSPECT_FIELD))
             else:
                 keep = not item.get(ORIG_ID_FIELD)
@@ -1895,7 +1938,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             # adopted value only while the fresh data still marks the track suspect (it rests on that)
             failed = True
             new = {**new, **{field: item.get(field) for field in ORIG_FIELDS if item.get(field)}}
-            if new.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE and not new.get(SUSPECT_FIELD):
+            if new.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES and not new.get(SUSPECT_FIELD):
                 new.update(dict.fromkeys(ORIG_LINK_FIELDS))
         reason = self._pending_reason(mark) if failed else None
         if reason and not final:
@@ -1911,7 +1954,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             totals["suspect"] += 1
         if new.get(ORIG_DATE_FIELD):
             totals["original"] += 1
-        if new.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE:
+        if new.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES:
             totals["adopted"] = totals.get("adopted", 0) + 1
         old = {f: item.get(f) for f in STORED_FIELDS}
         stale = [f for f in COMPUTED_YEARS if f in item.keys()]  # stored by an early version
@@ -1927,7 +1970,8 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         totals["changed"] += 1
         ui.print_(f"{item.artist} - {item.title}: {old.get(DATE_FIELD) or '-'} -> {new.get(DATE_FIELD) or '-'}"
                   + (f" (original {new[ORIG_DATE_FIELD]}"
-                     + (" adopted via AcoustID" if new.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE else "") + ")"
+                     + {ACOUSTID_SOURCE: " adopted via AcoustID", ISRC_SOURCE: " adopted via ISRC"}
+                     .get(new.get(ORIG_SOURCE_FIELD), "") + ")"
                      if new.get(ORIG_DATE_FIELD) else "")
                   + (" (remix/edit without link)" if new.get(UNLINKED_FIELD) else "")
                   + (" (suspect)" if new.get(SUSPECT_FIELD) else "")
@@ -2160,7 +2204,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                        key=lambda i: (i.albumartist, i.album, i.disc, i.track))
         for item in items:
             self._isrc_year(item, totals)
-            if item.get(ORIG_DATE_FIELD) and item.get(ORIG_SOURCE_FIELD) == ACOUSTID_SOURCE:
+            if item.get(ORIG_DATE_FIELD) and item.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES:
                 self._adopted(item, totals)
             elif (item.get(SUSPECT_FIELD) or item.get(UNLINKED_FIELD)) and not item.get(ORIG_DATE_FIELD):
                 self._evidence(item, totals, show_all)

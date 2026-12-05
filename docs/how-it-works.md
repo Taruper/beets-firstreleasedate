@@ -20,6 +20,10 @@ checks it, and stores it next to beets' own dates.
 
 1. **On import / `mbsync`:** the `musicbrainz` plugin hands every raw recording to the `mb_track_extract` event; the
    plugin keeps its `first-release-date` (`1984-11-13`, `1985-07` or `1985` – the precision MusicBrainz has).
+   January 1st is kept as the year only (`2010-01-01` → `2010`, since v0.5.0): editors enter YYYY-01-01 when only
+   the year is known, and a day the plugin cannot prove is never written. Example: Katy Perry's "Teenage Dream" has
+   `2010-01-01` from a withdrawn compilation; its first Official release is 2010-07-23 - the year is right, the day
+   was never known.
 2. **Plausibility check** on the album data before it is applied (`albuminfo_received`):
    * later than the release you own → dropped (impossible);
    * on a regular album, later than the album's first release → dropped: almost always the same song listed as a

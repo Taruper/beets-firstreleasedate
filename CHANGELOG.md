@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-06
+
+### Added
+
+- `acoustid: adopt` also accepts a shared **ISRC** as "the same audio": an earlier recording (e.g. the single) that
+  carries one of the track's ISRCs (beets field `isrc`, or the ISRCs of its recording) is treated like one sharing an
+  AcoustID track id - every other adoption rule is unchanged (same artists and title, same version words, length
+  ±5 s, Official release, conflict check). The ISRCs come with the search results already read, no extra request. An
+  adoption via ISRC is stored as `original_recording_source = isrc` (`acoustid` when both are shared).
+
+### Changed
+
+- A date of January 1st is stored and written as its year only (`2010-01-01` → `2010`): MusicBrainz editors use
+  YYYY-01-01 as a placeholder when only the year is known, and the plugin never invents a day. This also applies to
+  adopted dates. A refresh (`beet firstreleasedate`) rewrites such stored dates.
+  Side effect, on purpose: a compilation track whose recording date was YYYY-01-01 in the compilation's own year is
+  now marked suspect (the year may be the compilation's), like any other year-only date.
+- Another version that shares an ISRC with the track (not only an AcoustID) now blocks an adoption.
+
+## [0.4.0] - 2026-12-05
+
 ### Added
 
 - Pending tracks: when a lookup fails because MusicBrainz is not reachable (connection error, timeout, HTTP 429 or
