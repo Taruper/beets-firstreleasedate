@@ -244,7 +244,7 @@ def plugin_with(api=None, acoustid=None, **config):
     """There is only one plugin instance (beets registers its tag fields globally); configured afresh per test."""
     plugin = the_plugin()
     for key, value in {"follow_versions": "compilations", "max_work_recordings": 200, "acoustid": "list",
-                       "retry_pause": 0, **config}.items():
+                       "retry_pause": 0, "retry_on_import": False, **config}.items():
         if key == "acoustid_mode":
             key = "acoustid"
         plugin.config[key] = value
@@ -254,6 +254,7 @@ def plugin_with(api=None, acoustid=None, **config):
     plugin._api = api or FakeAPI()
     plugin._searches, plugin._credited, plugin._adoption_searches = {}, {}, {}
     plugin._transient, plugin._search_failures = [], {}
+    plugin._breaker, plugin._down, plugin._outage = False, None, None
     plugin._acoustid = fr.AcoustIDClient(plugin._log, get=acoustid or no_acoustid, interval=0)
     return plugin
 
@@ -2375,10 +2376,19 @@ def test_a_pending_track_keeps_its_adopted_date(lib, heptones_file):
 
 
 def test_a_failure_that_asking_again_cannot_fix_is_not_pending(lib, heptones_file, sleeps):
-    item = heptones_file(**{fr.RETRY_FIELD: 1, fr.RETRY_REASON_FIELD: "MusicBrainz HTTP 503"})
+    item = heptones_file()
     totals = plugin_with(FakeAPI(search_fails=True), acoustid_mode="adopt").fill(lib, [], pretend=False)
     assert totals["lookup_failed"] == 1 and totals["pending"] == 0 and sleeps == []
     assert fr.RETRY_FIELD not in lib.get_item(item.id).keys()
+
+
+def test_a_failure_that_asking_again_cannot_fix_keeps_an_old_pending_mark(lib, heptones_file, sleeps):
+    # review: an undecided track (unexpected answer, not an outage) must not lose its mark - it is still unknown
+    item = heptones_file(**{fr.RETRY_FIELD: 1, fr.RETRY_REASON_FIELD: "MusicBrainz HTTP 503"})
+    totals = plugin_with(FakeAPI(search_fails=True), acoustid_mode="adopt").fill(lib, [], pretend=False)
+    assert totals["lookup_failed"] == 1 and totals["pending"] == 0 and sleeps == []
+    stored = lib.get_item(item.id)
+    assert int(stored[fr.RETRY_FIELD]) == 1 and stored[fr.RETRY_REASON_FIELD] == "MusicBrainz HTTP 503"
 
 
 def test_a_definite_answer_clears_an_old_pending_mark(lib, heptones_file):
@@ -2472,8 +2482,8 @@ def import_api(failures):
                  error=requests.exceptions.ConnectionError("Max retries exceeded"))
 
 
-def test_import_retries_the_failed_tracks_at_the_end_of_the_album(sleeps):
-    plugin = plugin_with(import_api(failures=1), follow_versions="all", retry_pause=3)
+def test_import_retries_the_failed_tracks_at_the_end_of_the_album_when_asked_to(sleeps):
+    plugin = plugin_with(import_api(failures=1), follow_versions="all", retry_pause=3, retry_on_import=True)
     item = BeetsItem(title="t", mb_trackid="newrec", data_source="MusicBrainz")
     plugin.imported(None, Task([item], [TrackInfo(title="t", **{fr.DATE_FIELD: "2007"})]))
     assert sleeps == [3]
@@ -2526,3 +2536,112 @@ def test_a_singleton_whose_recording_lookup_fails_is_retried_then_pending(lib, t
     assert totals["pending"] == 0 and totals["changed"] == 1
     stored = lib.get_item(item.id)
     assert stored[fr.DATE_FIELD] == "1979" and fr.RETRY_FIELD not in stored.keys()
+
+
+# review of 0397de9: circuit breaker, listener errors, undecided answers, beets 2.14.1 query semantics
+
+def test_beets_matches_no_album_for_an_item_flexible_attribute(lib):
+    # beets 2.14.1 (the version on the NAS): an album query does not look at item flexible attributes - the reason
+    # why fill also collects the albums of the matching tracks
+    item = BeetsItem(title="t", path=b"/t.wav")
+    lib.add_album([item, BeetsItem(title="u", path=b"/u.wav")])
+    item[fr.RETRY_FIELD] = 1
+    item.store()
+    assert list(lib.albums(f"{fr.RETRY_FIELD}:1")) == []
+    assert [i.title for i in lib.items(f"{fr.RETRY_FIELD}:1")] == ["t"]
+
+
+def failed_requests(api):
+    return sum(1 for call in api.calls if call[0] == "failed")
+
+
+def compilation_album(lib, tmp_path, album_id, titles):
+    items = [BeetsItem(title=t, mb_trackid=t, mb_releasetrackid=t, mb_albumid=album_id, comp=True,
+                       data_source="MusicBrainz", path=os.fsencode(str(wav(tmp_path / f"{album_id}-{t}.wav"))))
+             for t in titles]
+    lib.add_album(items)
+    return AlbumInfo(tracks=[TrackInfo(title=t, track_id=t, release_track_id=t, **{fr.DATE_FIELD: "1999"})
+                             for t in titles], album_id=album_id, va=True, year=2000, original_year=2000,
+                     data_source="MusicBrainz")
+
+
+def two_compilations(lib, tmp_path, monkeypatch):
+    infos = {"rel1": compilation_album(lib, tmp_path, "rel1", ["a", "b", "c"]),
+             "rel2": compilation_album(lib, tmp_path, "rel2", ["d", "e"])}
+    monkeypatch.setattr(fr.metadata_plugins, "album_for_id", lambda album_id, source: infos[album_id])
+
+
+def recordings_down(failures=99):
+    data = {t: {"first_release_date": "1999"} for t in "abcde"}
+    return Flaky(FakeAPI(recordings=data), failures=failures, kinds=("recording",))
+
+
+def test_the_circuit_breaker_asks_once_per_album_and_once_in_the_retry(lib, tmp_path, monkeypatch, sleeps):
+    infos = compilation_album(lib, tmp_path, "rel1", ["a", "b", "c"])
+    monkeypatch.setattr(fr.metadata_plugins, "album_for_id", lambda *a: infos)
+    api = recordings_down()
+    totals = plugin_with(api, follow_versions="all", retry_pause=4).fill(lib, [], pretend=False)
+    assert totals["pending"] == 3 and sleeps == [4]
+    assert failed_requests(api) == 2  # one request in the first pass, one in the retry - not one per track
+    assert {i.get(fr.RETRY_REASON_FIELD) for i in lib.items()} == {"MusicBrainz HTTP 503"}
+
+
+def test_after_a_failed_retry_the_next_album_is_not_retried(lib, tmp_path, monkeypatch, sleeps):
+    two_compilations(lib, tmp_path, monkeypatch)
+    api = recordings_down()
+    totals = plugin_with(api, follow_versions="all", retry_pause=4).fill(lib, [], pretend=False)
+    assert totals["pending"] == 5
+    assert sleeps == [4]  # only the first album waits
+    assert failed_requests(api) == 3  # album 1: first pass + retry; album 2: first pass only
+
+
+def test_an_album_that_goes_through_ends_the_outage(lib, tmp_path, monkeypatch, sleeps):
+    two_compilations(lib, tmp_path, monkeypatch)
+    api = recordings_down(failures=2)  # album 1 fails twice (first pass + retry), then MusicBrainz is back
+    totals = plugin_with(api, follow_versions="all", retry_pause=4).fill(lib, [], pretend=False)
+    assert totals["pending"] == 3 and sleeps == [4]
+    assert not lib.items("mb_albumid:rel2").get().get(fr.RETRY_FIELD)
+
+
+def test_import_by_default_marks_pending_without_waiting_and_asks_once(sleeps):
+    api = import_api(failures=99)
+    plugin = plugin_with(api, follow_versions="all", retry_pause=3)
+    items = [BeetsItem(title=t, mb_trackid="newrec", data_source="MusicBrainz") for t in ("t", "u")]
+    items[1].mb_trackid = "orig"
+    plugin.imported(None, Task(items, [TrackInfo(title="t", **{fr.DATE_FIELD: "2007"}),
+                                       TrackInfo(title="u", **{fr.DATE_FIELD: "1983-08-22"})]))
+    assert sleeps == [] and failed_requests(api) == 1
+    assert all(i[fr.RETRY_FIELD] == 1 for i in items)
+    assert not plugin._breaker and plugin._down is None  # the breaker never outlives the album
+
+
+class ListenerError(Exception):
+    pass
+
+
+def test_an_error_in_an_albuminfo_listener_skips_the_album_and_keeps_the_mark(lib, heptones_file, monkeypatch):
+    # review: beets wraps the source lookup and the listeners; a failing third-party listener must not end the run
+    item = heptones_file(**{fr.RETRY_FIELD: 1, fr.RETRY_REASON_FIELD: "MusicBrainz HTTP 503"})
+    monkeypatch.setattr(fr.metadata_plugins, "get_metadata_source", lambda name: Source(heptones_release()))
+    import beets.plugins
+
+    monkeypatch.setattr(beets.plugins, "send", lambda *a, **k: (_ for _ in ()).throw(ListenerError("boom")))
+    totals = adopting().fill(lib, [], pretend=False)
+    assert totals["albums"] == 0 and totals["pending"] == 0
+    assert int(lib.get_item(item.id)[fr.RETRY_FIELD]) == 1
+    beets_config["raise_on_error"] = True
+    try:
+        with pytest.raises(ListenerError):
+            adopting().fill(lib, [], pretend=False)
+    finally:
+        beets_config["raise_on_error"] = False
+
+
+def test_an_unexpected_release_answer_is_neither_pending_nor_not_found(lib, heptones_file, monkeypatch, sleeps):
+    item = heptones_file(**{fr.RETRY_FIELD: 1, fr.RETRY_REASON_FIELD: "MusicBrainz HTTP 503"})
+    source = Source(heptones_release(), failures=99, error=ValueError("Expecting value: line 1 column 1"))
+    monkeypatch.setattr(fr.metadata_plugins, "get_metadata_source", lambda name: source)
+    totals = adopting().fill(lib, [], pretend=False)
+    assert source.calls == 1 and sleeps == [] and totals["pending"] == 0
+    stored = lib.get_item(item.id)
+    assert int(stored[fr.RETRY_FIELD]) == 1 and stored[fr.DATE_FIELD] == "2025"

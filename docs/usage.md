@@ -10,6 +10,7 @@ firstreleasedate:
   max_work_recordings: 200
   acoustid: list
   retry_pause: 30
+  retry_on_import: no
 ```
 
 * **`follow_versions`** (default `compilations`) – follow MusicBrainz "remix of" / "edit of" (and the deprecated
@@ -24,6 +25,8 @@ firstreleasedate:
   agree; `off`: never ask AcoustID. Never required.
 * **`retry_pause`** (default `30`) – seconds to wait before the tracks of an album whose lookup failed because
   MusicBrainz was not reachable are asked once more, see [Pending tracks](#pending-tracks). `0` retries at once.
+* **`retry_on_import`** (default `no`) – retry on import as well. Off by default: in an outage every album of a large
+  import would wait; the tracks are marked pending at once and `beet firstreleasedate --pending` asks later.
 
 ## Commands
 
@@ -57,9 +60,16 @@ unreachable) - run again later: beet firstreleasedate --pending`.
 ### Pending tracks
 
 When MusicBrainz is overloaded or not reachable (connection error, timeout, HTTP 429 or 5xx, also after the
-retries of beets' own client), a track's lookup has no answer - that is never taken as "no date". On import and in
-`beet firstreleasedate`, the failed tracks of an album are asked once more at the end of the album, after
-`retry_pause` seconds. A track that still fails keeps everything stored and is marked:
+retries of beets' own client), a track's lookup has no answer - that is never taken as "no date".
+
+* After the first such failure, the album's other MusicBrainz requests are not made (in an outage each request
+  already costs beets' own retries, half a minute or more): its remaining tracks fail at once.
+* `beet firstreleasedate` asks the failed tracks once more at the end of the album (singletons: at the end of the
+  singletons), after `retry_pause` seconds - again only until the first failure. When that retry fails too, the
+  next albums are not retried (each still asks once); an album that goes through ends this.
+* On import the failed tracks are marked pending at once, unless `retry_on_import: yes`.
+
+A track that still fails keeps everything stored and is marked:
 
 * `recording_first_release_pending` – `1`
 * `recording_first_release_pending_reason` – short text, e.g. `MusicBrainz HTTP 503`, `MusicBrainz timeout`,
@@ -67,7 +77,8 @@ retries of beets' own client), a track's lookup has no answer - that is never ta
 
 Both are database fields only, never written into the files. The next run that decides the track (with a date, or
 definitely without one: release deleted at MusicBrainz, track no longer on the release) removes them. A "not found"
-answer or an unexpected error is never pending.
+answer or an unexpected error (e.g. an HTML page instead of JSON) never makes a track pending - and leaves an
+existing mark alone, since the track is still undecided.
 
 ```sh
 beet ls recording_first_release_pending:1   # which tracks
@@ -141,4 +152,4 @@ Song year in path formats or smart playlists, preferring the source of a remix:
 * All requests go through beets' own MusicBrainz client, so beets' rate limit (1 request per second on the public
   server), retries, user agent and server settings from your `musicbrainz:` config apply. Filling a large library
   takes a while – that is intended. A failed lookup is logged and skipped, it never aborts an import; when
-  MusicBrainz was not reachable the track is retried once and otherwise marked pending (see above).
+  MusicBrainz was not reachable the track is marked pending (see above).

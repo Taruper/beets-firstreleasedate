@@ -66,7 +66,8 @@ firstreleasedate:
   suspect track an earlier date when the same audio and the same song by name agree. `off`: never ask. See [AcoustID](docs/acoustid.md).
 * **`max_work_recordings`** – work list only: read at most this many recordings of a work (`0` = all).
 * **`retry_pause`** (default `30`) – seconds before tracks whose lookup failed because MusicBrainz was not
-  reachable are asked once more at the end of their album.
+  reachable are asked once more at the end of their album (`beet firstreleasedate`; on import only with
+  `retry_on_import: yes`).
 
 Details: [Usage and options](docs/usage.md).
 
@@ -100,8 +101,8 @@ beet firstreleasedate --remove
 
 Run `beet firstreleasedate` after `mbsync`, too: `mbsync` does not follow remix/edit links.
 
-MusicBrainz down or overloaded? Tracks it could not answer are retried once and otherwise marked
-`recording_first_release_pending` (database only) - never treated as "no date". Later:
+MusicBrainz down or overloaded? Tracks it could not answer are marked `recording_first_release_pending` (database
+only) - never treated as "no date". Later:
 
 ```sh
 beet firstreleasedate --pending

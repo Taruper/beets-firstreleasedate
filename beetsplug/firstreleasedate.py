@@ -49,11 +49,15 @@ Config (defaults):
         max_work_recordings: 200        # --candidates: scan at most this many recordings of a work (0 = no limit)
         acoustid: list                  # list | adopt | off - key-free AcoustID evidence (never required)
         retry_pause: 30                 # seconds before failed tracks of an album are asked once more
+        retry_on_import: no             # also retry on import (default: mark pending at once, --pending later)
 
-Pending (MusicBrainz not reachable: connection error, timeout, HTTP 429/5xx - never "not found"): the failed tracks
-of an album are asked once more at its end, after `retry_pause` seconds; a track that still fails keeps everything
-stored and gets the database-only fields recording_first_release_pending = 1 and recording_first_release_pending_reason
-("MusicBrainz HTTP 503"), removed by the next run that decides it. `beet firstreleasedate --pending` asks again.
+Pending (MusicBrainz not reachable: connection error, timeout, HTTP 429/5xx - never "not found" or an unexpected
+answer): after the first such failure the album's other MusicBrainz requests are not made (circuit breaker - in an
+outage each request costs beets' own retries). `beet firstreleasedate` asks the failed tracks once more at the end of
+the album after `retry_pause` seconds (not when the previous album's retry failed too); the import only with
+`retry_on_import`. A track that still fails keeps everything stored and gets the database-only fields
+recording_first_release_pending = 1 and recording_first_release_pending_reason ("MusicBrainz HTTP 503"), removed by
+the next run that decides it (an undecided run for another reason leaves them). `beet firstreleasedate --pending`.
 
 AcoustID (`track/list_by_mbid`: no API key, no fingerprint, at most 1 request/s, any failure = no evidence):
     list   (default) --candidates shows a shared AcoustID between a doubtful track and an earlier recording of the
@@ -86,6 +90,8 @@ Commands
                                          limit), tracks mapped like beets' mbsync (release track id, else recording id
                                          plus disc/track); -n only shows what would change. Run it after `mbsync`:
                                          mbsync refreshes dates and suspect marks of albums, but not version sources.
+                                         An album query refreshes whole albums, a query for track fields (`title:`,
+                                         recording_first_release_pending:1) only the matching tracks of an album.
     beet firstreleasedate --pending [-n] [QUERY]
                                          only tracks marked pending (= query recording_first_release_pending:1)
     beet firstreleasedate --remove [-n] [QUERY]
@@ -346,6 +352,15 @@ class ServiceHTTPError(Exception):
         self.status_code = status_code
 
 
+class ServiceDown(Exception):
+    """Not asked: an earlier request of the same album already failed for a transient reason (circuit breaker - in an
+    outage every request costs beets' own retries, half a minute or more)."""
+
+    def __init__(self, reason: str):
+        super().__init__(f"{reason} earlier in this album - not asked again")
+        self.reason = reason
+
+
 TOO_MANY_ERRORS_RE = re.compile(r"too many (\d{3}) error responses")
 
 
@@ -359,6 +374,8 @@ def transient_reason(exc: BaseException | None, service: str = "MusicBrainz") ->
     seen = set()
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
+        if isinstance(exc, ServiceDown):
+            return exc.reason
         status = getattr(exc, "status_code", None)
         if status is None:
             status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -1117,7 +1134,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
 
         Item._media_tag_fields = Item._media_tag_fields | set(TAG_FIELDS)
         self.config.add({"follow_versions": "compilations", "max_work_recordings": 200, "acoustid": "list",
-                         "retry_pause": RETRY_PAUSE})
+                         "retry_pause": RETRY_PAUSE, "retry_on_import": False})
         for year_field, date_field in COMPUTED_YEARS.items():
             self.template_fields[year_field] = lambda item, field=date_field: year_of(item.get(field))
         self._lookups: dict[str, dict] = {}
@@ -1131,6 +1148,12 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         # transient_reason of every failed request in this run (appended, never cleared): a decision that raised
         # LookupFailed is "pending" when a new entry was added while it ran (see _pending_reason)
         self._transient: list[str] = []
+        # circuit breaker, armed in fill and on import only: `_down` = MusicBrainz failed transiently in the current
+        # album (later requests of the album fail at once); `_outage` = the retry of the previous album failed too
+        # (the next album's failed tracks are marked pending without pause and retry)
+        self._breaker = False
+        self._down: str | None = None
+        self._outage: str | None = None
         self._search_failures: dict[tuple[str, tuple[str, str]], str | None] = {}  # failed cached search -> reason
         # beets' re-import (`import -L`, same path again) copies the old flexible fields back after the new match
         # was applied; values this plugin decides on must come from the new match instead (removals are re-applied
@@ -1218,12 +1241,20 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             self._api = MusicBrainzAPI()
         return self._api
 
+    def _mb_guarded(self):
+        """The MusicBrainz client for a request of a decision: raises ServiceDown instead when MusicBrainz already
+        failed for a transient reason in this album (see _note)."""
+        if self._down:
+            raise ServiceDown(self._down)
+        return self._mb()
+
     def _lookup(self, recording_id: str, strict: bool = False) -> dict:
         """Recording with its relations. strict=True raises LookupFailed instead of returning {} on a failed request -
         used wherever an empty answer would remove stored values (a network hiccup must never delete a date)."""
         if recording_id not in self._lookups:
             try:
-                self._lookups[recording_id] = self._mb().get_recording(recording_id, includes=["recording-rels"])
+                self._lookups[recording_id] = self._mb_guarded().get_recording(recording_id,
+                                                                               includes=["recording-rels"])
             except Exception as exc:  # noqa: BLE001 – a failed lookup must not break an import
                 self._log.warning("firstreleasedate: recording {0} not available: {1}", recording_id, exc)
                 self._note(exc)
@@ -1269,6 +1300,8 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         reason = transient_reason(exc, service)
         if reason:
             self._transient.append(reason)
+            if self._breaker and service == "MusicBrainz":
+                self._down = reason  # the rest of this album is not asked again (_mb_guarded)
         return reason
 
     def _renote(self, key) -> None:
@@ -1290,6 +1323,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 self._search_failures.pop((kind, key), None)
         if self._acoustid is not None:
             self._acoustid.reset_failures()
+        self._down = None
 
     def _retry_pause(self) -> None:
         """Wait `retry_pause` seconds (default RETRY_PAUSE) before asking once more."""
@@ -1414,7 +1448,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         None when MusicBrainz answers 404 (deleted) - a definite answer. Any other failure raises LookupFailed."""
         if recording_id not in self._credited:
             try:
-                rec = self._mb().get_recording(recording_id, includes=["artist-credits"])
+                rec = self._mb_guarded().get_recording(recording_id, includes=["artist-credits"])
             except Exception as exc:  # noqa: BLE001
                 if is_not_found(exc):
                     self._credited[recording_id] = None
@@ -1441,16 +1475,19 @@ class FirstReleaseDatePlugin(BeetsPlugin):
     DECISIONS = "_firstreleasedate_decisions"  # attribute on the import task: [(item, decided values)]
 
     def imported(self, session, task) -> None:
-        """The match is chosen and applied (before beets adds the items): decide this plugin's fields per item. Tracks
-        whose decision failed because MusicBrainz (or AcoustID) was not reachable are asked once more at the end of
-        the album, after `retry_pause` seconds; still failing, they are marked pending (RETRY_FIELD)."""
+        """The match is chosen and applied (before beets adds the items): decide this plugin's fields per item. A
+        track whose decision failed because MusicBrainz (or AcoustID) was not reachable is marked pending
+        (RETRY_FIELD); after the first such failure the album's other requests to MusicBrainz are not made (circuit
+        breaker). With `retry_on_import` the failed tracks are asked once more at the end of the album, after
+        `retry_pause` seconds - off by default: in an outage every album would wait, `--pending` asks later."""
         decisions = []
+        self._breaker, self._down = True, None
         try:
             matched = [(item, track) for item, track in self._matched(task) if from_musicbrainz(item)]
             for item, track in matched:  # Discogs & co. are left out: nothing to ask MusicBrainz, nothing to take
                 decisions.append(self._decide(session, item, track))
             failed = [n for n, decision in enumerate(decisions) if decision[4]]
-            if failed:
+            if failed and self.config["retry_on_import"].get(bool) and self._outage is None:
                 self._log.warning("firstreleasedate: {0} of {1} tracks failed ({2}) - trying again in {3} s",
                                   len(failed), len(decisions), decisions[failed[0]][4],
                                   self.config["retry_pause"].get())
@@ -1459,10 +1496,17 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 for n in failed:
                     decisions[n] = self._decide(session, *matched[n])
                 still = [decisions[n][4] for n in failed if decisions[n][4]]
-                if still:
-                    self._log.warning("firstreleasedate: {0}", pending_summary(still))
+                self._outage = still[0] if still else None
+            else:
+                still = [decisions[n][4] for n in failed]
+                if not failed:
+                    self._outage = None
+            if still:
+                self._log.warning("firstreleasedate: {0}", pending_summary(still))
         except Exception as exc:  # noqa: BLE001
             self._log.warning("firstreleasedate: original recordings skipped: {0}", exc)
+        finally:
+            self._breaker, self._down = False, None
         setattr(task, self.DECISIONS, [decision[:4] for decision in decisions])
 
     def _decide(self, session, item, track) -> tuple:
@@ -1489,7 +1533,9 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         except LookupFailed:
             kept = "lookup"  # MusicBrainz not reachable: keep what is stored, next refresh tries again
             reason = self._pending_reason(mark)
-        values.update({RETRY_FIELD: 1 if reason else None, RETRY_REASON_FIELD: reason})
+        if reason or not kept:
+            values.update({RETRY_FIELD: 1 if reason else None, RETRY_REASON_FIELD: reason})
+        # else: undecided for another reason (an unexpected answer, too many candidates): a pending mark stays
         # the guard also covers a kept original that the new own date no longer allows
         if drop_invalid_original({DATE_FIELD: item.get(DATE_FIELD), ORIG_DATE_FIELD: item.get(ORIG_DATE_FIELD),
                                   ORIG_SOURCE_FIELD: item.get(ORIG_SOURCE_FIELD), **values}):
@@ -1641,35 +1687,43 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         return list(albums.values())
 
     def _info(self, kind: str, mbid: str, source: str):
-        """(AlbumInfo/TrackInfo or None, transient reason or None) - like beets' `metadata_plugins.album_for_id` /
-        `track_for_id`, but a request that failed because the server was not reachable is told apart from "not
-        found" (beets logs and swallows both)."""
+        """(AlbumInfo/TrackInfo or None, transient reason or None, failed) - like beets' `metadata_plugins.album_for_id`
+        / `track_for_id` (beets logs and swallows every error, "not found" included), but told apart: None + no
+        reason + not failed is "not found" at MusicBrainz; failed without a reason is an error that asking again
+        cannot fix (an unexpected answer, an error in another plugin's listener) - nothing is decided then."""
+        from beets import config
+
         find = getattr(metadata_plugins, "get_metadata_source", None)
         plugin = find(source) if find else None
-        if plugin is None:
-            return getattr(metadata_plugins, f"{kind}_for_id")(mbid, source), None
+        if plugin is None:  # no source plugin loaded: beets' own function, a None is not known to be "not found"
+            info = getattr(metadata_plugins, f"{kind}_for_id")(mbid, source)
+            return info, None, info is None
+        label = "release" if kind == "album" else "recording"
         try:
+            if self._down:
+                raise ServiceDown(self._down)
             info = getattr(plugin, f"{kind}_for_id")(mbid)
         except Exception as exc:  # noqa: BLE001 – one album must not end the refresh
-            label = "release" if kind == "album" else "recording"
+            if config["raise_on_error"].get(bool):
+                raise
             self._log.warning("firstreleasedate: {0} {1} not available: {2}", label, mbid, exc)
-            return None, self._note(exc)
+            return None, self._note(exc), True
         if info:
             from beets.plugins import send
 
-            send(f"{kind}info_received", info=info)  # the plausibility check (checked) and other plugins
-        return info, None
+            try:  # the plausibility check (checked) and other plugins' listeners, as beets wraps them
+                send(f"{kind}info_received", info=info)
+            except Exception as exc:  # noqa: BLE001
+                if config["raise_on_error"].get(bool):
+                    raise
+                self._log.warning("firstreleasedate: {0} {1} skipped, a {2}info_received listener failed: {3}",
+                                  label, mbid, kind, exc)
+                return None, None, True
+        return info, None, False
 
-    def _info_with_retry(self, kind: str, mbid: str, source: str):
-        info, reason = self._info(kind, mbid, source)
-        if info is None and reason:
-            self._log.warning("firstreleasedate: {0} {1}: {2} - trying again in {3} s",
-                              "release" if kind == "album" else "recording", mbid, reason,
-                              self.config["retry_pause"].get())
-            self._retry_pause()
-            self._reset_failures()
-            info, reason = self._info(kind, mbid, source)
-        return info, reason
+    def _may_retry(self) -> bool:
+        """Pause and ask once more? Not when the retry of the previous album failed as well (outage)."""
+        return self._outage is None
 
     def _mark_pending(self, item, reason: str | None, totals: dict, pretend: bool) -> None:
         """Store (reason) or clear (None) the pending mark of an item whose stored values stay as they are."""
@@ -1683,43 +1737,75 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         item.store()
 
     def fill(self, lib, query, *, pretend: bool) -> dict:
-        """Refresh albums and singletons. A track whose decision failed because MusicBrainz (or AcoustID) was not
-        reachable is asked once more at the end of its album (or of the singletons) after `retry_pause` seconds; when
-        it still fails its stored values stay and it is marked pending (`pending` in the summary)."""
+        """Refresh albums and singletons. When MusicBrainz (or AcoustID) is not reachable for a track, the album's
+        other requests to MusicBrainz are not made (circuit breaker), and the failed tracks are asked once more at
+        the end of the album (or of the singletons) after `retry_pause` seconds - unless the previous album's retry
+        failed too. A track that still fails keeps its stored values and is marked pending (`pending`)."""
         totals = {"albums": 0, "tracks": 0, "changed": 0, "no_date": 0, "suspect": 0, "original": 0,
                   "other_source": 0, "unmatched": 0, "pending": 0}
-        for album, only in self._albums(lib, query):
-            if not album.mb_albumid:
-                continue
-            if not from_musicbrainz(album):
-                totals["other_source"] += 1
-                continue
-            items = [item for item in album.items() if only is None or item.id in only]
-            info, reason = self._info_with_retry("album", album.mb_albumid, album.get("data_source") or "MusicBrainz")
-            if info is None:
-                if not reason:
-                    self._log.warning("firstreleasedate: {0}: release {1} not found", album, album.mb_albumid)
-                for item in items:  # not reachable: pending; not found: no use asking again
-                    if from_musicbrainz(item):
-                        self._mark_pending(item, reason, totals, pretend)
-                continue
-            find_track = track_mapper(info)
-            totals["albums"] += 1
-            later = []
-            for item in items:
-                track = find_track(item)
-                if track is None:
-                    # not on the release as MusicBrainz has it now (tracklist re-entered, merged release with new
-                    # track ids, no ids at all): unknown is not "no date" - leave the item exactly as it is
-                    totals["unmatched"] += 1
-                    self._log.info("firstreleasedate: {0}: not found in release {1}, skipped", item, album.mb_albumid)
-                    self._mark_pending(item, None, totals, pretend)
+        self._breaker, self._down, self._outage = True, None, None
+        try:
+            for album, only in self._albums(lib, query):
+                if not album.mb_albumid:
                     continue
-                new = {f: track.get(f) for f in (DATE_FIELD, SUSPECT_FIELD)}
-                if self._apply(item, new, totals, pretend, final=False):
-                    later.append((item, new))
-            self._retry(later, totals, pretend)
-        # singletons (no album): one recording lookup each, no album context for plausibility checks
+                if not from_musicbrainz(album):
+                    totals["other_source"] += 1
+                    continue
+                self._fill_album(album, only, totals, pretend)
+            self._fill_singletons(lib, query, totals, pretend)
+        finally:
+            self._breaker, self._down = False, None
+        reasons = totals.pop("_reasons", [])
+        ui.print_("FIRSTRELEASEDATE-RESULT " + ", ".join(f"{k}={v}" for k, v in totals.items()))
+        if reasons:
+            ui.print_(pending_summary(reasons))
+        return totals
+
+    def _fill_album(self, album, only, totals: dict, pretend: bool) -> None:
+        self._down = None  # every album asks afresh
+        items = [item for item in album.items() if (only is None or item.id in only) and from_musicbrainz(item)]
+        source = album.get("data_source") or "MusicBrainz"
+        info, reason, failed = self._info("album", album.mb_albumid, source)
+        if info is None and reason and self._may_retry():
+            self._log.warning("firstreleasedate: release {0}: {1} - trying again in {2} s", album.mb_albumid, reason,
+                              self.config["retry_pause"].get())
+            self._retry_pause()
+            self._reset_failures()
+            info, reason, failed = self._info("album", album.mb_albumid, source)
+            self._outage = reason
+        if info is None:
+            if reason:  # not reachable: pending
+                self._outage = reason
+                for item in items:
+                    self._mark_pending(item, reason, totals, pretend)
+            elif failed:  # an error asking again cannot fix: nothing decided, a pending mark stays
+                self._log.warning("firstreleasedate: {0}: release {1} skipped", album, album.mb_albumid)
+            else:  # not found (deleted at MusicBrainz): no use asking again
+                self._log.warning("firstreleasedate: {0}: release {1} not found", album, album.mb_albumid)
+                for item in items:
+                    self._mark_pending(item, None, totals, pretend)
+            return
+        find_track = track_mapper(info)
+        totals["albums"] += 1
+        later = []
+        for item in items:
+            track = find_track(item)
+            if track is None:
+                # not on the release as MusicBrainz has it now (tracklist re-entered, merged release with new
+                # track ids, no ids at all): unknown is not "no date" - leave the item exactly as it is
+                totals["unmatched"] += 1
+                self._log.info("firstreleasedate: {0}: not found in release {1}, skipped", item, album.mb_albumid)
+                self._mark_pending(item, None, totals, pretend)
+                continue
+            new = {f: track.get(f) for f in (DATE_FIELD, SUSPECT_FIELD)}
+            if self._apply(item, new, totals, pretend, final=False):
+                later.append((item, new))
+        self._retry(later, totals, pretend)
+
+    def _fill_singletons(self, lib, query, totals: dict, pretend: bool) -> None:
+        """Singletons (no album): one recording lookup each, no album context for plausibility checks; retried
+        together like the tracks of one album."""
+        self._down = None
         later = []
         for item in lib.items(list(query) + ["singleton:true"]):
             if item.album_id or not item.mb_trackid:  # "a , b" queries: the extra term only binds to the last part
@@ -1727,48 +1813,63 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             if not from_musicbrainz(item):
                 totals["other_source"] += 1
                 continue
-            info, reason = self._info("track", item.mb_trackid, item.get("data_source") or "MusicBrainz")
-            if info is None and reason:
-                later.append((item, None))
-                continue
-            if info is None:
-                self._log.warning("firstreleasedate: {0}: recording {1} not found", item, item.mb_trackid)
-                self._mark_pending(item, None, totals, pretend)
-                continue
-            new = {DATE_FIELD: info.get(DATE_FIELD)}
-            if self._apply(item, new, totals, pretend, final=False):
+            new = self._singleton_values(item, totals, pretend, final=False)
+            if new is not None and self._apply(item, new, totals, pretend, final=False):
                 later.append((item, new))
+            elif new is None and self._down:  # its recording lookup failed for a transient reason
+                later.append((item, None))
         self._retry(later, totals, pretend)
-        reasons = totals.pop("_reasons", [])
-        ui.print_("FIRSTRELEASEDATE-RESULT " + ", ".join(f"{k}={v}" for k, v in totals.items()))
-        if reasons:
-            ui.print_(pending_summary(reasons))
-        return totals
+
+    def _singleton_values(self, item, totals: dict, pretend: bool, final: bool) -> dict | None:
+        """{DATE_FIELD: ...} from the singleton's recording, or None (not found, failed - marked when `final` or
+        when the answer is definite)."""
+        info, reason, failed = self._info("track", item.mb_trackid, item.get("data_source") or "MusicBrainz")
+        if info is not None:
+            return {DATE_FIELD: info.get(DATE_FIELD)}
+        if reason:
+            if final:
+                self._mark_pending(item, reason, totals, pretend)
+        elif failed:
+            self._log.warning("firstreleasedate: {0}: recording {1} skipped", item, item.mb_trackid)
+        else:
+            self._log.warning("firstreleasedate: {0}: recording {1} not found", item, item.mb_trackid)
+            self._mark_pending(item, None, totals, pretend)
+        return None
 
     def _retry(self, later: list, totals: dict, pretend: bool) -> None:
-        """Ask once more for the tracks whose decision failed for a transient reason ([(item, fetched values or
-        None when the singleton's recording itself could not be fetched)]), after `retry_pause` seconds."""
+        """The tracks whose decision failed for a transient reason ([(item, fetched values, or None for a singleton
+        whose recording could not be fetched)]): asked once more after `retry_pause` seconds - the circuit breaker
+        stops at the first track that fails again - or, when the previous album's retry failed as well, decided at
+        once without a request to MusicBrainz (marked pending)."""
         if not later:
+            if not self._down:
+                self._outage = None  # this album went through: MusicBrainz is back
             return
-        self._log.warning("firstreleasedate: {0} tracks failed - trying again in {1} s", len(later),
-                          self.config["retry_pause"].get())
-        self._retry_pause()
-        self._reset_failures()
+        retry = self._may_retry()
+        if retry:
+            self._log.warning("firstreleasedate: {0} tracks failed ({1}) - trying again in {2} s", len(later),
+                              self._down or "AcoustID", self.config["retry_pause"].get())
+            self._retry_pause()
+            self._reset_failures()
+        still = []
         for item, new in later:
-            if new is None:  # a singleton whose recording lookup failed
-                info, reason = self._info("track", item.mb_trackid, item.get("data_source") or "MusicBrainz")
-                if info is None:
-                    if not reason:
-                        self._log.warning("firstreleasedate: {0}: recording {1} not found", item, item.mb_trackid)
-                    self._mark_pending(item, reason, totals, pretend)
+            if new is None:
+                new = self._singleton_values(item, totals, pretend, final=True)
+                if new is None:
+                    if self._down:
+                        still.append(self._down)
                     continue
-                new = {DATE_FIELD: info.get(DATE_FIELD)}
-            self._apply(item, new, totals, pretend)
+            reason = self._apply(item, new, totals, pretend)
+            if reason:
+                still.append(reason)
+        if retry:
+            self._outage = still[0] if still else None
 
-    def _apply(self, item, new: dict, totals: dict, pretend: bool, final: bool = True) -> bool:
-        """Compare an item with freshly fetched MusicBrainz values; store and write only what changed. Returns True
-        (and changes and counts nothing) when `final` is False and the decision failed for a transient reason - the
-        caller asks again later; with `final` such a track keeps its stored values and is marked pending."""
+    def _apply(self, item, new: dict, totals: dict, pretend: bool, final: bool = True) -> str | None:
+        """Compare an item with freshly fetched MusicBrainz values; store and write only what changed. Returns the
+        reason when the decision failed for a transient reason (else None): with `final` False nothing is changed or
+        counted then - the caller asks again later -, with `final` the track keeps its stored values and is marked
+        pending. A decision that failed for another reason leaves an existing pending mark alone."""
         # the item as it will be after this refresh (what the original and the AcoustID rules look at)
         probe = {"mb_trackid": item.mb_trackid, "comp": item.comp, "albumtypes": item.get("albumtypes"),
                  "title": item.title, "artist": item.artist, "mb_artistid": item.mb_artistid,
@@ -1798,7 +1899,8 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 new.update(dict.fromkeys(ORIG_LINK_FIELDS))
         reason = self._pending_reason(mark) if failed else None
         if reason and not final:
-            return True
+            return reason
+        keep_mark = failed and not reason  # undecided, but not because of an outage: neither set nor clear
         totals["tracks"] += 1
         if failed:
             totals["lookup_failed"] = totals.get("lookup_failed", 0) + 1
@@ -1819,8 +1921,9 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 totals["tag_retry"] = totals.get("tag_retry", 0) + 1
                 if self._write_own_tags(item):
                     item.store()
-            self._mark_pending(item, reason, totals, pretend)  # the pending mark alone is no change
-            return False
+            if not keep_mark:
+                self._mark_pending(item, reason, totals, pretend)  # the pending mark alone is no change
+            return reason
         totals["changed"] += 1
         ui.print_(f"{item.artist} - {item.title}: {old.get(DATE_FIELD) or '-'} -> {new.get(DATE_FIELD) or '-'}"
                   + (f" (original {new[ORIG_DATE_FIELD]}"
@@ -1830,8 +1933,9 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                   + (" (suspect)" if new.get(SUSPECT_FIELD) else "")
                   + (f" (pending: {reason})" if reason else ""))
         if pretend:
-            self._mark_pending(item, reason, totals, pretend)  # counted only
-            return False
+            if not keep_mark:
+                self._mark_pending(item, reason, totals, pretend)  # counted only
+            return reason
         for field in STORED_FIELDS:
             if new.get(field):
                 item[field] = new[field]
@@ -1840,9 +1944,10 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             del item[field]
         if ui.should_write():
             self._write_own_tags(item)  # a successful write also clears the pending tag deletions
-        self._mark_pending(item, reason, totals, pretend)  # stores the item
+        if not keep_mark:
+            self._mark_pending(item, reason, totals, pretend)
         item.store()
-        return False
+        return reason
 
     def _write_own_tags(self, item) -> bool:
         """Write ONLY this plugin's tags into the item's file and leave every other tag exactly as it is.
@@ -1926,7 +2031,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         complete = False
         try:  # beets' client already retries and keeps the rate limit
             for _ in range(ADOPTION_SEARCH_PAGES):
-                page = self._mb()._get_resource("recording", query=adoption_query(*key), limit=100,
+                page = self._mb_guarded()._get_resource("recording", query=adoption_query(*key), limit=100,
                                                 offset=len(results))
                 batch = page.get("recordings") or []
                 results += batch
@@ -2002,7 +2107,8 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         result = None
         try:
             for _ in range(pages):
-                page = self._mb()._get_resource("release", recording=recording_id, limit=100, offset=len(releases))
+                page = self._mb_guarded()._get_resource("release", recording=recording_id, limit=100,
+                                                        offset=len(releases))
                 batch = page.get("releases") or []
                 releases += batch
                 if not batch or len(releases) >= int(page.get("release_count") or 0):
