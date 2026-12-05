@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Side effect, on purpose: a compilation track whose recording date was YYYY-01-01 in the compilation's own year is
   now marked suspect (the year may be the compilation's), like any other year-only date.
 - Another version that shares an ISRC with the track (not only an AcoustID) now blocks an adoption.
+- A remix/edit source dated January 1st of the track's own year is no longer taken as an earlier original (the
+  day is a placeholder, so it is not provably earlier).
+- The recording lookups now ask MusicBrainz for ISRCs as well (same requests, no extra cost).
 
 ## [0.4.0] - 2026-12-05
 

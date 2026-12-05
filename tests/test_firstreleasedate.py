@@ -209,7 +209,10 @@ class FakeAPI:
 
     def get_recording(self, rid, includes=None):
         self.calls.append(("recording", rid))
-        return self.recordings.get(rid, {})
+        rec = self.recordings.get(rid, {})
+        if "isrcs" in rec and "isrcs" not in (includes or []):  # like MusicBrainz: ISRCs only when asked for
+            rec = {k: v for k, v in rec.items() if k != "isrcs"}
+        return rec
 
     def search(self, entity, filters, limit=None, offset=0):
         self.calls.append(("search", filters.get("recording")))
@@ -2727,3 +2730,29 @@ def test_january_first_in_the_compilation_year_counts_as_doubtful():
     fr.check_album(info)
     assert fields(info.tracks[0])[fr.DATE_FIELD] == "2010"
     assert fields(info.tracks[0])[fr.SUSPECT_FIELD] == 1
+
+
+
+def test_isrc_of_the_own_recording_is_read_from_musicbrainz():
+    # the track's beets field `isrc` is empty: the recording lookup must ask for its ISRCs
+    api = heptones_api()
+    api.searches[YGB][1]["isrcs"] = [ISRC_1995]
+    api.recordings[HEPTONES_2025] = {**api.recordings[HEPTONES_2025], "isrcs": [ISRC_1995]}
+    plugin = plugin_with(api, acoustid=acoustid_server({}), acoustid_mode="adopt", follow_versions="all")
+    assert plugin.original_fields(adopt_item()) == {**ADOPTED, fr.ORIG_SOURCE_FIELD: "isrc"}
+
+
+def test_a_stored_isrc_adoption_survives_a_search_that_misses_its_source():
+    api = heptones_api(search=False)  # the phrase search no longer returns the 1995 recording
+    api.recordings[HEPTONES_1995] = {**heptones_1995_rec(), "isrcs": [ISRC_1995]}
+    plugin = plugin_with(api, acoustid=acoustid_server({}), acoustid_mode="adopt", follow_versions="all")
+    adopted = {**ADOPTED, fr.ORIG_SOURCE_FIELD: "isrc"}
+    assert plugin.original_fields(adopt_item(isrc=ISRC_1995, **adopted)) == adopted
+
+
+def test_an_original_dated_january_first_of_the_own_year_is_not_followed():
+    data = {"rmx": {"first_release_date": "2010-06-01", "recording_relations": [rel("remix", "src")]},
+            "src": {"first_release_date": "2010-01-01"}, "old": {"first_release_date": "2009-01-01"},
+            "rmx2": {"first_release_date": "2010-06-01", "recording_relations": [rel("remix", "old")]}}
+    assert fr.find_original(data.get, "rmx", (2010, 6, 1)) is None
+    assert fr.find_original(data.get, "rmx2", (2010, 6, 1)) == ("old", "2009")

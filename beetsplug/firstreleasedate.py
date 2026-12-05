@@ -611,8 +611,8 @@ def find_original(lookup, recording_id: str, own) -> tuple[str, str] | None:
         if not nxt:
             break
         queue = nxt
-    if best is None or earlier_or_same(own, best[1]):
-        return None
+    if best is None or earlier_or_same(own, stored_date(best[1])):
+        return None  # a January 1st placeholder in the own year is no proof of an earlier original
     return best[0], format_date(stored_date(best[1]))
 
 
@@ -1294,8 +1294,8 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         used wherever an empty answer would remove stored values (a network hiccup must never delete a date)."""
         if recording_id not in self._lookups:
             try:
-                self._lookups[recording_id] = self._mb_guarded().get_recording(recording_id,
-                                                                               includes=["recording-rels"])
+                self._lookups[recording_id] = self._mb_guarded().get_recording(
+                    recording_id, includes=["recording-rels", "isrcs"])  # isrcs: own audio for adoption (v0.5.0)
             except Exception as exc:  # noqa: BLE001 – a failed lookup must not break an import
                 self._log.warning("firstreleasedate: recording {0} not available: {1}", recording_id, exc)
                 self._note(exc)
@@ -1491,7 +1491,8 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         None when MusicBrainz answers 404 (deleted) - a definite answer. Any other failure raises LookupFailed."""
         if recording_id not in self._credited:
             try:
-                rec = self._mb_guarded().get_recording(recording_id, includes=["artist-credits"])
+                # isrcs: a stored source adopted via ISRC must still be recognised as the same audio (v0.5.0)
+                rec = self._mb_guarded().get_recording(recording_id, includes=["artist-credits", "isrcs"])
             except Exception as exc:  # noqa: BLE001
                 if is_not_found(exc):
                     self._credited[recording_id] = None
