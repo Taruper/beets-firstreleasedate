@@ -2968,3 +2968,26 @@ def test_open_suspect_query_from_the_readme(lib):
     query = ("recording_first_release_suspect:1 ^recording_first_release_checked::. "
              "^recording_first_release_confirmed:1 ^original_recording_first_release_date::.")
     assert [i.title for i in lib.items(query)] == ["open"]
+
+
+@pytest.mark.parametrize("title, artists", [(YGB + " (single version)", (HEPTONES,)), (YGB, (HEPTONES, "other-artist"))],
+                         ids=["other title notes", "further artist credited"])
+def test_checked_is_not_set_when_a_related_earlier_recording_exists(title, artists):
+    """Review 06.12.2026: the empty pool alone (exactly the same artists and full title) is not "nothing earlier" -
+    an earlier recording of the same song with other title notes or credits makes the year doubtful."""
+    api = checked_api()
+    api.searches[YGB] = [*api.searches[YGB], search_rec("early-related", "1970", title, 150000, artists)]
+    plugin = plugin_with(api, acoustid=acoustid_server({}), acoustid_mode="adopt", follow_versions="no")
+    assert plugin.original_fields(adopt_item()) == {}
+
+
+def test_a_check_mark_decided_on_reimport_onto_another_recording_stays(lib, tmp_path, run_import):
+    """Review 06.12.2026: reapply removed a mark this run had just decided when the old row was another recording."""
+    item, folder = library_track(lib, tmp_path)
+    for field in (fr.ORIG_DATE_FIELD, fr.ORIG_ID_FIELD):
+        del item[field]
+    item.store()
+    plugin_with(song_api([]), acoustid=acoustid_server({}), acoustid_mode="adopt", follow_versions="no")
+    info = release_info("2000")
+    info.tracks[0].track_id = "newrec"
+    assert run_import(info, paths=[folder]).get(fr.CHECKED_FIELD) == fr.CHECKED_REASON

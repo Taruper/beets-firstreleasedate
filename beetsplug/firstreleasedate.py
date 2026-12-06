@@ -1494,6 +1494,9 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             own_isrcs = sorted(isrc_codes(item.get("isrc")) | isrc_codes(own_rec.get("isrcs")))
             if earlier_isrcs({DATE_FIELD: item.get(DATE_FIELD), "isrc": own_isrcs}):
                 return {}  # an ISRC assigned before the own date: an earlier release may be missing
+            own_year = year_of(item.get(DATE_FIELD))
+            if any((year_of(rec.get("first_release_date")) or own_year) < own_year for rec in related):
+                return {}  # an earlier recording of the same song exists (other title notes or credits): not harmless
             return {CHECKED_FIELD: CHECKED_REASON}
         if len(related) > ACOUSTID_MAX_POOL:
             # too many to compare: only a definite "no earlier candidate shares an AcoustID" is an answer
@@ -1667,10 +1670,12 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 current = {f: item.get(f) for f in (DATE_FIELD, ORIG_DATE_FIELD, ORIG_SOURCE_FIELD)}
                 if drop_invalid_original(current):
                     self._remove(item, ORIG_LINK_FIELDS)
-                # a check mark copied back (kept): only while suspect, without an original, for the same recording
-                if item.get(CHECKED_FIELD) and (not item.get(SUSPECT_FIELD) or item.get(ORIG_DATE_FIELD) or any(
-                        (old.get("mb_trackid") or "") != (item.get("mb_trackid") or "")
-                        for old in replaced.get(item) or [])):
+                # a check mark copied back (kept): only while suspect, without an original, for the same recording;
+                # a mark this run decided (CHECKED_FIELD in values) belongs to the new recording and stays
+                if item.get(CHECKED_FIELD) and (not item.get(SUSPECT_FIELD) or item.get(ORIG_DATE_FIELD) or (
+                        CHECKED_FIELD not in values and any(
+                            (old.get("mb_trackid") or "") != (item.get("mb_trackid") or "")
+                            for old in replaced.get(item) or []))):
                     self._remove(item, [CHECKED_FIELD])
                 # the replaced item's pending deletions may have overwritten this run's ones: keep both
                 set_pending_tags(item, pending | pending_tags(item))
