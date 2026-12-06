@@ -123,11 +123,12 @@ for the track (no AcoustID/MusicBrainz adoption requests, stored values stay):
 beet modify recording_first_release_confirmed=1 artist:'The Heptones' title:'Young, Gifted and Black'
 ```
 
-`beet firstreleasedate` counts `checked`, `confirmed` and `open` (suspect minus both) next to `suspect`, and
-`--candidates` marks such tracks. The open ones:
+`beet firstreleasedate` counts, next to `suspect`, how each suspect track is resolved: `confirmed` (by you), `dated`
+(an earlier original date was found - adopted, linked at MusicBrainz or read from the file), `checked` (research found
+nothing earlier) and `open` (the rest); `--candidates` marks checked/confirmed tracks. The open ones:
 
 ```sh
-beet ls recording_first_release_suspect:1 '^recording_first_release_checked::.' '^recording_first_release_confirmed:1'
+beet ls recording_first_release_suspect:1 '^recording_first_release_checked::.' '^recording_first_release_confirmed:1'     '^original_recording_first_release_date::.'
 ```
 
 (`^` negates a term; `::.` matches any non-empty value, so a missing field counts as "not checked".)

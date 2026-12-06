@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `mbsync` and `beet firstreleasedate`). `recording_first_release_confirmed = 1` is the user's own decision (`beet
   modify`): the plugin never writes or removes it and skips the adoption research for such a track (stored values
   stay, no AcoustID/MusicBrainz adoption requests); the suspect mark is still computed.
-- `beet firstreleasedate`: summary counters `checked`, `confirmed` and `open` (suspect tracks that are neither); the
+- `beet firstreleasedate`: summary counters `confirmed`, `dated` (an earlier original date found), `checked` and `open` (the rest of the suspect tracks); the
   change line shows `(suspect, checked: ...)` / `(suspect, confirmed)`, and `--candidates` marks such tracks. README:
   query for the open suspect tracks.
 

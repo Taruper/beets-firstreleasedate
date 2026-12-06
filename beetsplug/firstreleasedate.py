@@ -1842,7 +1842,7 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         the end of the album (or of the singletons) after `retry_pause` seconds - unless the previous album's retry
         failed too. A track that still fails keeps its stored values and is marked pending (`pending`)."""
         totals = {"albums": 0, "tracks": 0, "changed": 0, "no_date": 0, "suspect": 0, "checked": 0, "confirmed": 0,
-                  "open": 0, "original": 0,
+                  "dated": 0, "open": 0, "original": 0,
                   "other_source": 0, "unmatched": 0, "pending": 0}
         self._breaker, self._down, self._outage = True, None, None
         try:
@@ -2015,8 +2015,10 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             totals["no_date"] += 1
         if new.get(SUSPECT_FIELD):
             totals["suspect"] += 1
-            # resolved: confirmed by the user, else checked by the research; the rest is open
-            totals["confirmed" if item.get(CONFIRMED_FIELD) else "checked" if new.get(CHECKED_FIELD) else "open"] += 1
+            # resolved: confirmed by the user, an earlier original date found (adopted/linked/read), checked by the
+            # research; the rest is open
+            totals["confirmed" if item.get(CONFIRMED_FIELD) else "dated" if new.get(ORIG_DATE_FIELD)
+                   else "checked" if new.get(CHECKED_FIELD) else "open"] += 1
         if new.get(ORIG_DATE_FIELD):
             totals["original"] += 1
         if new.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES:

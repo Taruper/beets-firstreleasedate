@@ -2838,7 +2838,7 @@ def test_checked_is_removed_when_an_earlier_recording_now_exists(lib, heptones_f
     totals = adopting(links=links).fill(lib, [], pretend=False)
     stored = lib.get_item(item.id)
     assert fr.CHECKED_FIELD not in stored.keys() and (stored.get(fr.ORIG_SOURCE_FIELD) == "acoustid") is adopted
-    assert totals["open"] == 1  # open = suspect - checked - confirmed (an adopted track is still suspect)
+    assert (totals["dated"], totals["open"]) == ((1, 0) if adopted else (0, 1))  # an adopted date resolves it
 
 
 @pytest.mark.parametrize("kept", [ADOPTED, CHECKED], ids=["adopted", "checked"])
@@ -2960,11 +2960,11 @@ def test_worklist_marks_checked_and_confirmed_tracks(capsys):
 def test_open_suspect_query_from_the_readme(lib):
     plugin_with()
     for title, extra in [("open", {}), ("checked", CHECKED), ("confirmed", {fr.CONFIRMED_FIELD: 1}),
-                         ("not suspect", None)]:
+                         ("dated", {fr.ORIG_DATE_FIELD: "1969"}), ("not suspect", None)]:
         item = BeetsItem(title=title)
         if extra is not None:
             item.update({fr.SUSPECT_FIELD: 1, **extra})
         lib.add(item)
     query = ("recording_first_release_suspect:1 ^recording_first_release_checked::. "
-             "^recording_first_release_confirmed:1")
+             "^recording_first_release_confirmed:1 ^original_recording_first_release_date::.")
     assert [i.title for i in lib.items(query)] == ["open"]
