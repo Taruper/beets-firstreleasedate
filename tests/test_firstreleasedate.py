@@ -1274,6 +1274,7 @@ HEPTONES_FP = "fda9c998-656b-4874-9cf7-6fd86b201cc6"
 HEPTONES_ACOUSTIDS = {HEPTONES_2025: [HEPTONES_FP], HEPTONES_1995: [HEPTONES_FP]}
 YGB = "Young, Gifted and Black"
 ADOPTED = {fr.ORIG_DATE_FIELD: "1995", fr.ORIG_ID_FIELD: HEPTONES_1995, fr.ORIG_SOURCE_FIELD: "acoustid"}
+CHECKED = {fr.CHECKED_FIELD: fr.CHECKED_REASON}  # v0.5.0: the complete search found nothing earlier
 
 
 def heptones_1995_rec():
@@ -1565,7 +1566,7 @@ def test_a_stored_source_the_search_missed_is_looked_up_directly():
     assert plugin.original_fields(adopt_item(**ADOPTED)) == ADOPTED  # no flip-flop
     assert ("recording", HEPTONES_1995) in api.calls
     assert plugin_with(heptones_api(search=False), acoustid=acoustid_server(HEPTONES_ACOUSTIDS),
-                       acoustid_mode="adopt", follow_versions="no").original_fields(adopt_item()) == {}
+                       acoustid_mode="adopt", follow_versions="no").original_fields(adopt_item()) == CHECKED
 
 
 def test_an_adopted_date_must_be_a_calendar_year_earlier():
@@ -1975,7 +1976,7 @@ def not_found():
     return HTTPNotFoundError(response=FakeResponse(404))
 
 
-@pytest.mark.parametrize("error, expected", [(not_found, {}), (lambda: OSError("timed out"), "unknown")],
+@pytest.mark.parametrize("error, expected", [(not_found, CHECKED), (lambda: OSError("timed out"), "unknown")],
                          ids=["404", "network"])
 def test_a_deleted_stored_source_is_a_definite_answer(error, expected):
     class Gone(FakeAPI):
@@ -2046,7 +2047,7 @@ def test_nothing_to_adopt_is_decided_before_the_cap():
     api.searches[YGB] = [search_rec(f"r{i}", "2030", f"{YGB} (take {i})", 154000, (HEPTONES,))
                          for i in range(fr.ACOUSTID_MAX_POOL + 5)]  # many later takes, nothing earlier
     plugin = plugin_with(api, acoustid_mode="adopt", follow_versions="no")  # no_acoustid: no request allowed
-    assert plugin.original_fields(adopt_item()) == {}
+    assert plugin.original_fields(adopt_item()) == CHECKED
 
 
 def test_fill_keeps_an_original_of_unknown_origin_when_the_acoustid_step_cannot_decide(lib, heptones_file):
@@ -2756,3 +2757,214 @@ def test_an_original_dated_january_first_of_the_own_year_is_not_followed():
             "rmx2": {"first_release_date": "2010-06-01", "recording_relations": [rel("remix", "old")]}}
     assert fr.find_original(data.get, "rmx", (2010, 6, 1)) is None
     assert fr.find_original(data.get, "rmx2", (2010, 6, 1)) == ("old", "2009")
+
+
+# resolved suspect marks (v0.5.0): recording_first_release_checked (plugin) and _confirmed (user)
+
+def checked_api(**counts):
+    """Heptones without the 1995 recording: the (complete) search has nothing earlier of the same artist and title."""
+    api = heptones_api(search=False)
+    api.counts.update(counts)
+    return api
+
+
+def test_checked_is_set_when_the_complete_search_has_nothing_earlier(lib, heptones_file, capsys):
+    item = heptones_file()
+    totals = adopting(checked_api()).fill(lib, [], pretend=False)
+    stored = lib.get_item(item.id)
+    assert stored[fr.CHECKED_FIELD] == fr.CHECKED_REASON
+    assert (totals["suspect"], totals["checked"], totals["confirmed"], totals["open"]) == (1, 1, 0, 0)
+    assert "(suspect, checked: no earlier recording)" in capsys.readouterr().out
+    assert not any("CHECKED" in name for name in raw_tag_names(stored))  # database only
+    assert adopting(checked_api()).fill(lib, [], pretend=False)["changed"] == 0  # stable
+
+
+def test_checked_pretend_counts_but_stores_nothing(lib, heptones_file):
+    item = heptones_file()
+    totals = adopting(checked_api()).fill(lib, [], pretend=True)
+    assert totals["checked"] == 1 and totals["changed"] == 1
+    assert fr.CHECKED_FIELD not in lib.get_item(item.id).keys()
+
+
+@pytest.mark.parametrize("case", ["search fails", "search incomplete", "acoustid gave up", "acoustid down"])
+@pytest.mark.parametrize("before", [None, fr.CHECKED_REASON])
+def test_checked_is_never_set_or_removed_on_an_undecided_answer(lib, heptones_file, case, before):
+    item = heptones_file(**({fr.CHECKED_FIELD: before} if before else {}))
+    if case == "search fails":
+        plugin = adopting(FakeAPI(search_fails=True))
+    elif case == "search incomplete":
+        plugin = adopting(checked_api(**{YGB: 500}))  # MusicBrainz counts more than it sent
+    elif case == "acoustid gave up":
+        plugin = adopting(checked_api())
+        plugin._acoustid.failures = fr.ACOUSTID_MAX_FAILURES
+    else:  # an earlier recording exists, AcoustID cannot be asked
+        plugin = plugin_with(heptones_api(), acoustid=acoustid_server({}, fail=OSError("down")), acoustid_mode="adopt")
+    plugin.fill(lib, [], pretend=False)
+    assert lib.get_item(item.id).get(fr.CHECKED_FIELD) == before
+
+
+def test_checked_is_not_set_when_an_own_isrc_is_from_an_earlier_year():
+    plugin = plugin_with(checked_api(), acoustid_mode="adopt", follow_versions="no")
+    assert plugin.original_fields(adopt_item(isrc=ISRC_1995)) == {}
+    api = checked_api()  # the ISRC of the own recording at MusicBrainz counts too
+    api.recordings[HEPTONES_2025] = {**api.recordings[HEPTONES_2025], "isrcs": [ISRC_1995]}
+    plugin = plugin_with(api, acoustid_mode="adopt", follow_versions="no")
+    assert plugin.original_fields(adopt_item(**{fr.CHECKED_FIELD: fr.CHECKED_REASON})) == {}  # removed
+    assert plugin_with(checked_api(), acoustid_mode="adopt", follow_versions="no").original_fields(
+        adopt_item(isrc="JMA012500001")) == CHECKED  # assigned in the own year: no hint
+
+
+@pytest.mark.parametrize("mode", ["list", "off"])
+def test_checked_stays_without_research(mode):
+    plugin = plugin_with(checked_api(), acoustid_mode=mode, follow_versions="no")
+    assert plugin.original_fields(adopt_item(**CHECKED)) == CHECKED
+    assert plugin._api.calls == []
+
+
+def test_checked_is_removed_when_no_longer_suspect(lib, heptones_file, monkeypatch):
+    item = heptones_file(**CHECKED)
+    regular = heptones_release()
+    regular.va, regular.albumtypes = False, ["album"]
+    fr.check_album(regular)
+    monkeypatch.setattr(fr.metadata_plugins, "album_for_id", lambda *a: regular)
+    totals = adopting(checked_api()).fill(lib, [], pretend=False)
+    assert totals["checked"] == 0 and fr.CHECKED_FIELD not in lib.get_item(item.id).keys()
+
+
+@pytest.mark.parametrize("links, adopted", [(HEPTONES_ACOUSTIDS, True), ({HEPTONES_2025: [HEPTONES_FP]}, False)],
+                         ids=["adopted", "earlier recording, no shared AcoustID"])
+def test_checked_is_removed_when_an_earlier_recording_now_exists(lib, heptones_file, links, adopted):
+    item = heptones_file(**CHECKED)
+    totals = adopting(links=links).fill(lib, [], pretend=False)
+    stored = lib.get_item(item.id)
+    assert fr.CHECKED_FIELD not in stored.keys() and (stored.get(fr.ORIG_SOURCE_FIELD) == "acoustid") is adopted
+    assert totals["open"] == 1  # open = suspect - checked - confirmed (an adopted track is still suspect)
+
+
+@pytest.mark.parametrize("kept", [ADOPTED, CHECKED], ids=["adopted", "checked"])
+def test_confirmed_skips_the_research_and_is_never_touched(lib, heptones_file, kept):
+    item = heptones_file(**{fr.CONFIRMED_FIELD: 1, fr.RETRY_FIELD: 1, fr.RETRY_REASON_FIELD: "AcoustID HTTP 503",
+                            **kept})
+    api = heptones_api(search=False)
+    totals = plugin_with(api, acoustid_mode="adopt").fill(lib, [], pretend=False)  # no_acoustid: no request allowed
+    assert not [c for c in api.calls if c[0] in ("phrase-search", "release")]
+    stored = lib.get_item(item.id)
+    assert {f: stored.get(f) for f in kept} == kept  # stored values stay as they are
+    assert int(stored[fr.CONFIRMED_FIELD]) == 1 and fr.RETRY_FIELD not in stored.keys()  # decided: no longer pending
+    assert (totals["suspect"], totals["confirmed"], totals["checked"], totals["open"]) == (1, 1, 0, 0)
+    assert "lookup_failed" not in totals and totals["pending"] == 0
+    stored.write()
+    assert not any("CONFIRMED" in name or "CHECKED" in name for name in raw_tag_names(stored))
+    plugin_with(api).remove(lib, [], pretend=False)  # undo removes the plugin's fields, not the user's
+    stored = lib.get_item(item.id)
+    assert fr.CHECKED_FIELD not in stored.keys() and int(stored[fr.CONFIRMED_FIELD]) == 1
+
+
+def test_import_sets_checked_and_skips_confirmed_tracks():
+    track = TrackInfo(title=YGB, **{fr.DATE_FIELD: "2025", fr.SUSPECT_FIELD: 1})
+    item = BeetsItem(title=YGB, mb_trackid=HEPTONES_2025, mb_artistid=HEPTONES, length=154.0, comp=True,
+                     data_source="MusicBrainz")
+    task = Task([item], [track])
+    adopting(checked_api()).imported(None, task)
+    assert item[fr.CHECKED_FIELD] == fr.CHECKED_REASON
+    api = heptones_api()
+    item = BeetsItem(title=YGB, mb_trackid=HEPTONES_2025, mb_artistid=HEPTONES, length=154.0, comp=True,
+                     data_source="MusicBrainz", **{fr.CONFIRMED_FIELD: 1})
+    plugin_with(api, acoustid_mode="adopt").imported(None, Task([item], [track]))
+    assert not [c for c in api.calls if c[0] == "phrase-search"]
+    assert int(item[fr.CONFIRMED_FIELD]) == 1 and not item.get(fr.ORIG_DATE_FIELD)
+
+
+def checked_library_track(lib, tmp_path, **extra):
+    """A suspect track without an original whose suspect mark an earlier run resolved (`checked`)."""
+    item, folder = library_track(lib, tmp_path)
+    for field in (fr.ORIG_DATE_FIELD, fr.ORIG_ID_FIELD):
+        del item[field]
+    item.update({**CHECKED, **extra})
+    item.store()
+    media = MediaFile(item.path)
+    del media.original_recording_first_release_date
+    media.save()
+    assert file_tags(item) == ("1999", None)
+    return item, folder
+
+
+def song_api(searches=(), search_fails=False):
+    song = {"title": "Song", "first_release_date": "2000"}
+    return FakeAPI(searches={"Song": list(searches)}, recordings={"oldrec": song, "newrec": song},
+                   releases={"cand": [release("lp", "Official", "1985")]}, search_fails=search_fails)
+
+
+@pytest.mark.parametrize("case, kept", [
+    ("search fails", True),  # undecided: beets' re-import bookkeeping brings the stored mark back
+    ("acoustid list", True),  # no research
+    ("nothing earlier", True),  # decided afresh
+    ("earlier recording", False),  # a definite answer that no longer supports it
+])
+def test_reimport_keeps_or_removes_checked(lib, tmp_path, run_import, case, kept):
+    _, folder = checked_library_track(lib, tmp_path)
+    earlier = [search_rec("cand", "1985", "Song", 100, ("a",))] if case == "earlier recording" else []
+    plugin_with(song_api(earlier, search_fails=case == "search fails"),
+                acoustid=acoustid_server({"oldrec": ["fp"], "cand": ["other"]}),
+                acoustid_mode="list" if case == "acoustid list" else "adopt", follow_versions="no")
+    info = release_info("2000")
+    info.tracks[0].track_id = "oldrec"
+    new = run_import(info, paths=[folder])
+    assert int(new[fr.SUSPECT_FIELD]) == 1
+    assert new.get(fr.CHECKED_FIELD) == (fr.CHECKED_REASON if kept else None)
+    assert not any("CHECKED" in name for name in raw_tag_names(new))
+
+
+@pytest.mark.parametrize("case", ["another recording", "no longer suspect"])
+def test_reimport_removes_checked_when_undecided_but_no_longer_backed(lib, tmp_path, run_import, case):
+    _, folder = checked_library_track(lib, tmp_path)
+    plugin_with(song_api(search_fails=True), acoustid_mode="adopt", follow_versions="no")  # undecided
+    info = release_info("1990" if case == "no longer suspect" else "2000")  # 1990: earlier than the compilation
+    if case == "no longer suspect":
+        info.tracks[0].track_id = "oldrec"
+    new = run_import(info, paths=[folder])
+    assert new.mb_trackid == ("newrec" if case == "another recording" else "oldrec")
+    assert bool(new.get(fr.SUSPECT_FIELD)) is (case == "another recording") and fr.CHECKED_FIELD not in new.keys()
+
+
+def test_reimport_of_a_confirmed_track_skips_the_research_and_keeps_the_mark(lib, tmp_path, run_import):
+    _, folder = checked_library_track(lib, tmp_path, **{fr.CONFIRMED_FIELD: 1})
+    api = song_api([search_rec("cand", "1985", "Song", 100, ("a",))])
+    plugin_with(api, acoustid_mode="adopt", follow_versions="no")  # no_acoustid: no request allowed
+    info = release_info("2000")
+    info.tracks[0].track_id = "oldrec"
+    new = run_import(info, paths=[folder])
+    assert not [c for c in api.calls if c[0] == "phrase-search"]
+    assert int(new[fr.CONFIRMED_FIELD]) == 1 and new[fr.CHECKED_FIELD] == fr.CHECKED_REASON
+
+
+@pytest.mark.parametrize("date, track_id, kept", [("2025", HEPTONES_2025, True), ("1995", HEPTONES_2025, False),
+                                                  ("2025", "other-recording", False)])
+def test_mbsync_keeps_checked_only_for_the_same_doubtful_recording(lib, date, track_id, kept):
+    plugin_with(acoustid_mode="adopt")
+    item = BeetsItem(title=YGB, mb_trackid=HEPTONES_2025, mb_releasetrackid="rt", comp=True,
+                     data_source="MusicBrainz", **{fr.DATE_FIELD: "2025", fr.SUSPECT_FIELD: 1, **CHECKED})
+    lib.add_album([item])
+    mbsync(item, TrackInfo(title=YGB, track_id=track_id, release_track_id="rt", **{fr.DATE_FIELD: date}))
+    assert (item.get(fr.CHECKED_FIELD) == fr.CHECKED_REASON) is kept
+
+
+def test_worklist_marks_checked_and_confirmed_tracks(capsys):
+    item = Item(artist="A", title="T", album="Hits", mb_trackid="r", **{fr.SUSPECT_FIELD: 1, **CHECKED})
+    fr.FirstReleaseDatePlugin._header("D", item)
+    fr.FirstReleaseDatePlugin._header("D", Item(item, **{fr.CONFIRMED_FIELD: 1}))
+    out = capsys.readouterr().out
+    assert "(checked: no earlier recording)" in out and "(confirmed)" in out
+
+
+def test_open_suspect_query_from_the_readme(lib):
+    plugin_with()
+    for title, extra in [("open", {}), ("checked", CHECKED), ("confirmed", {fr.CONFIRMED_FIELD: 1}),
+                         ("not suspect", None)]:
+        item = BeetsItem(title=title)
+        if extra is not None:
+            item.update({fr.SUSPECT_FIELD: 1, **extra})
+        lib.add(item)
+    query = ("recording_first_release_suspect:1 ^recording_first_release_checked::. "
+             "^recording_first_release_confirmed:1")
+    assert [i.title for i in lib.items(query)] == ["open"]

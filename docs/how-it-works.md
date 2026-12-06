@@ -91,6 +91,11 @@ All fields are flexible, typed beets fields.
 * **`recording_first_release_suspect`** (no tag)
   `1` on compilations when the date is the same as or later than the compilation's own date (often an unmerged
   recording at MusicBrainz).
+* **`recording_first_release_checked`** (no tag, v0.5.0)
+  `no earlier recording` on a suspect track when the adoption research (`acoustid: adopt`) definitely found nothing
+  earlier; kept on an undecided answer, removed when no longer backed. **`recording_first_release_confirmed`** (no
+  tag): `1`, set by the user - never written or removed by the plugin; the adoption research is skipped. See
+  [Resolved suspect marks](../README.md#resolved-suspect-marks).
 * **`recording_version_unlinked`** (no tag)
   `1` when the recording calls itself a remix/edit/remaster (MusicBrainz disambiguation, or the notes in its title
   such as "(2020 remastered)") but has no link to its source yet.

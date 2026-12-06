@@ -63,6 +63,14 @@ the album after `retry_pause` seconds (not when the previous album's retry faile
 recording_first_release_pending = 1 and recording_first_release_pending_reason ("MusicBrainz HTTP 503"), removed by
 the next run that decides it (an undecided run for another reason leaves them). `beet firstreleasedate --pending`.
 
+Resolved suspect marks (v0.5.0, database only, never a file tag): `recording_first_release_checked` = "no earlier
+recording" when the adoption research (`acoustid: adopt`) definitely found nothing earlier - a complete search without
+an earlier recording of the same artists and title, and no own ISRC assigned before the track's date. Kept on an
+undecided answer, removed when the track is no longer suspect, gets an original date or a definite answer no longer
+supports it. `recording_first_release_confirmed` = 1 is the user's decision (`beet modify`): the plugin never writes or
+removes it and skips the adoption research for such a track (stored values stay). Open suspect tracks:
+`recording_first_release_suspect:1 ^recording_first_release_checked::. ^recording_first_release_confirmed:1`.
+
 AcoustID (`track/list_by_mbid`: no API key, no fingerprint, at most 1 request/s, any failure = no evidence):
     list   (default) --candidates shows a shared AcoustID between a doubtful track and an earlier recording of the
            same artist and title as evidence (class F)
@@ -146,7 +154,14 @@ ISRC_SOURCE = "isrc"
 ADOPTED_SOURCES = frozenset({ACOUSTID_SOURCE, ISRC_SOURCE})
 ORIG_LINK_FIELDS = (ORIG_DATE_FIELD, ORIG_ID_FIELD, ORIG_SOURCE_FIELD)  # always set and removed together
 ORIG_FIELDS = (*ORIG_LINK_FIELDS, UNLINKED_FIELD)
-STORED_FIELDS = (DATE_FIELD, SUSPECT_FIELD, *ORIG_FIELDS)
+# v0.5.0, database only: a suspect track the adoption research definitely resolved (CHECKED_REASON: the complete
+# search found no earlier recording of the same artists and title, and no own ISRC is from an earlier year). Set and
+# removed by the plugin; an undecided answer keeps it. CONFIRMED_FIELD = 1 is the user's own decision (`beet modify`):
+# never written or removed by the plugin, the adoption research is skipped for such a track.
+CHECKED_FIELD = "recording_first_release_checked"
+CHECKED_REASON = "no earlier recording"
+CONFIRMED_FIELD = "recording_first_release_confirmed"
+STORED_FIELDS = (DATE_FIELD, SUSPECT_FIELD, *ORIG_FIELDS, CHECKED_FIELD)
 TAG_FIELDS = (DATE_FIELD, ORIG_DATE_FIELD)
 # tag fields ("a;b") this plugin removed from the item whose tags are still to be deleted from the file: kept in the
 # database until a write of the item's own file succeeds, so a locked file or `import.write: no` cannot leave a stale
@@ -436,6 +451,11 @@ class AdoptionUnknown(LookupFailed):
     """The AcoustID adoption step could not decide (AcoustID or a MusicBrainz request in that step failed, a release
     status cannot be told, an unexpected error). MusicBrainz has already answered "no relationship": only a value
     adopted via AcoustID is kept, a relationship-based original follows that answer."""
+
+
+class AdoptionSkipped(AdoptionUnknown):
+    """The adoption research was not made: the user confirmed the track (CONFIRMED_FIELD). Stored values stay as with
+    AdoptionUnknown, but the track is decided - no failure, no pending mark."""
 
 
 ACOUSTID_URL = "https://api.acoustid.org/v2/track/list_by_mbid"
@@ -1154,7 +1174,9 @@ class FirstReleaseDatePlugin(BeetsPlugin):
     item_types: ClassVar[dict[str, types.Type]] = {YEAR_FIELD: YearType(), SUSPECT_FIELD: types.NullInteger(),
                                                    ORIG_YEAR_FIELD: YearType(),
                                                    UNLINKED_FIELD: types.NullInteger(),
-                                                   RETRY_FIELD: types.NullInteger()}
+                                                   RETRY_FIELD: types.NullInteger(),
+                                                   CHECKED_FIELD: types.STRING,
+                                                   CONFIRMED_FIELD: types.NullInteger()}
 
     def __init__(self):
         super().__init__()
@@ -1437,11 +1459,20 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         recording of the same artists and base title (10 ids each, at most ACOUSTID_MAX_POOL recordings), one release
         browse (up to 3 pages) per earlier candidate sharing an AcoustID with the same length. Raises
         AdoptionUnknown (or LookupFailed) when an answer is unknown - an unreachable server never removes an adopted
-        date; a definite "no" (AcoustID answered, the track no longer suspect, ...) removes it."""
+        date; a definite "no" (AcoustID answered, the track no longer suspect, ...) removes it.
+
+        CHECKED_FIELD (v0.5.0) follows the same rule: CHECKED_REASON on the definite "nothing earlier" answer (the
+        complete search has no earlier recording of the same artists and title, no own ISRC is from an earlier year),
+        the stored value echoed where no research was made (not adopt, incomplete search), absent (= removed) on every
+        other answer. A track confirmed by the user (CONFIRMED_FIELD) raises AdoptionSkipped before any request."""
         own = parse_date(item.get(DATE_FIELD))
-        if (not item.get(SUSPECT_FIELD) or not own or not item.get("mb_artistid") or not item.get("title")
-                or self.acoustid_mode() != "adopt"):
+        if not item.get(SUSPECT_FIELD):
             return {}
+        keep_check = {CHECKED_FIELD: item.get(CHECKED_FIELD)} if item.get(CHECKED_FIELD) else {}
+        if not own or not item.get("mb_artistid") or not item.get("title") or self.acoustid_mode() != "adopt":
+            return keep_check
+        if item.get(CONFIRMED_FIELD):
+            raise AdoptionSkipped("confirmed by the user")
         if self._acoustid_client().exhausted:
             self._renote_acoustid()
             raise AdoptionUnknown("AcoustID not available in this run")
@@ -1457,8 +1488,13 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 results.append(source)
         related = adoption_related(item, results)
         pool = adoption_pool(item, related)
-        if not pool:
-            return {}  # nothing earlier to adopt from: a definite answer
+        if not pool:  # nothing earlier to adopt from: a definite answer
+            if not complete:
+                return keep_check  # more results at MusicBrainz: "nothing earlier at all" is not decided
+            own_isrcs = sorted(isrc_codes(item.get("isrc")) | isrc_codes(own_rec.get("isrcs")))
+            if earlier_isrcs({DATE_FIELD: item.get(DATE_FIELD), "isrc": own_isrcs}):
+                return {}  # an ISRC assigned before the own date: an earlier release may be missing
+            return {CHECKED_FIELD: CHECKED_REASON}
         if len(related) > ACOUSTID_MAX_POOL:
             # too many to compare: only a definite "no earlier candidate shares an AcoustID" is an answer
             if len(pool) > ACOUSTID_MAX_POOL:
@@ -1564,20 +1600,24 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             values.update({f: track.get(f) for f in (DATE_FIELD, SUSPECT_FIELD)})
             self._set(item, values)
         kept = reason = None
+        skipped = False
         mark = len(self._transient)
         try:
             new = self.original_fields(self._with_stored_source(session, item))
-            values.update({f: new.get(f) for f in ORIG_FIELDS})
-        except AdoptionUnknown:
+            values.update({f: new.get(f) for f in (*ORIG_FIELDS, CHECKED_FIELD)})
+        except AdoptionUnknown as exc:
             # MusicBrainz answered "no relationship, not unlinked"; whether an adopted value stays is decided
             # in the import stage, after beets' re-import bookkeeping (it copies the old value back)
             kept = "adoption"
             values[UNLINKED_FIELD] = None
-            reason = self._pending_reason(mark)
+            skipped = isinstance(exc, AdoptionSkipped)  # confirmed by the user: decided, nothing failed
+            reason = None if skipped else self._pending_reason(mark)
         except LookupFailed:
             kept = "lookup"  # MusicBrainz not reachable: keep what is stored, next refresh tries again
             reason = self._pending_reason(mark)
-        if reason or not kept:
+        if not item.get(SUSPECT_FIELD):
+            values[CHECKED_FIELD] = None  # a kept check mark only while the track is suspect (see reapply)
+        if reason or not kept or skipped:
             values.update({RETRY_FIELD: 1 if reason else None, RETRY_REASON_FIELD: reason})
         # else: undecided for another reason (an unexpected answer, too many candidates): a pending mark stays
         # the guard also covers a kept original that the new own date no longer allows
@@ -1591,8 +1631,9 @@ class FirstReleaseDatePlugin(BeetsPlugin):
     def _with_stored_source(session, item):
         """The item as `original_fields` should see it on a re-import: beets copies the old flexible fields back only
         after this event (when the items are added), so the adoption source stored for the same recording in the
-        library row with this path is looked up here - otherwise a search that misses it would remove it."""
-        if item.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES or not getattr(session, "lib", None) or not item.get("path"):
+        library row with this path is looked up here - otherwise a search that misses it would remove it. The same
+        for the check mark of the same recording and the user's confirmation (beets copies it back as well)."""
+        if not getattr(session, "lib", None) or not item.get("path"):
             return item
         try:
             from beets.dbcore.query import PathQuery
@@ -1600,11 +1641,18 @@ class FirstReleaseDatePlugin(BeetsPlugin):
             rows = list(session.lib.items(query=PathQuery("path", item.path)))
         except Exception:  # noqa: BLE001 – only a help for the decision, never a reason to fail
             return item
-        old = next((row for row in rows if row.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES and row.get(ORIG_ID_FIELD)
-                    and row.get("mb_trackid") == item.get("mb_trackid")), None)
-        if old is None:
-            return item
-        return Overlay(item, {ORIG_ID_FIELD: old[ORIG_ID_FIELD], ORIG_SOURCE_FIELD: old[ORIG_SOURCE_FIELD]})
+        same = [row for row in rows if row.get("mb_trackid") == item.get("mb_trackid")]
+        values = {}
+        old = next((row for row in same if row.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES and row.get(ORIG_ID_FIELD)),
+                   None)
+        if old is not None and item.get(ORIG_SOURCE_FIELD) not in ADOPTED_SOURCES:
+            values.update({ORIG_ID_FIELD: old[ORIG_ID_FIELD], ORIG_SOURCE_FIELD: old[ORIG_SOURCE_FIELD]})
+        checked = next((row[CHECKED_FIELD] for row in same if row.get(CHECKED_FIELD)), None)
+        if checked and not item.get(CHECKED_FIELD):
+            values[CHECKED_FIELD] = checked
+        if not item.get(CONFIRMED_FIELD) and any(row.get(CONFIRMED_FIELD) for row in rows):
+            values[CONFIRMED_FIELD] = 1
+        return Overlay(item, values) if values else item
 
     def reapply(self, session, task) -> None:
         """Import stage (after beets applied the match and added the items, before files are moved and written):
@@ -1619,6 +1667,11 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 current = {f: item.get(f) for f in (DATE_FIELD, ORIG_DATE_FIELD, ORIG_SOURCE_FIELD)}
                 if drop_invalid_original(current):
                     self._remove(item, ORIG_LINK_FIELDS)
+                # a check mark copied back (kept): only while suspect, without an original, for the same recording
+                if item.get(CHECKED_FIELD) and (not item.get(SUSPECT_FIELD) or item.get(ORIG_DATE_FIELD) or any(
+                        (old.get("mb_trackid") or "") != (item.get("mb_trackid") or "")
+                        for old in replaced.get(item) or [])):
+                    self._remove(item, [CHECKED_FIELD])
                 # the replaced item's pending deletions may have overwritten this run's ones: keep both
                 set_pending_tags(item, pending | pending_tags(item))
                 item.store()
@@ -1669,6 +1722,9 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                 if not getattr(item, "id", None) or not from_musicbrainz(item):
                     continue
                 self._remove(item, [f for f in (DATE_FIELD, SUSPECT_FIELD) if track.get(f) is None])
+                if not track.get(SUSPECT_FIELD) or (track.get("track_id") or item.get("mb_trackid")) \
+                        != item.get("mb_trackid"):
+                    self._remove(item, [CHECKED_FIELD])  # it rests on the doubtful date of exactly this recording
                 if item.get(ORIG_DATE_FIELD) and not original_allowed(track.get(DATE_FIELD), item.get(ORIG_DATE_FIELD),
                                                                       item.get(ORIG_SOURCE_FIELD)):
                     self._remove(item, ORIG_LINK_FIELDS)
@@ -1785,7 +1841,8 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         other requests to MusicBrainz are not made (circuit breaker), and the failed tracks are asked once more at
         the end of the album (or of the singletons) after `retry_pause` seconds - unless the previous album's retry
         failed too. A track that still fails keeps its stored values and is marked pending (`pending`)."""
-        totals = {"albums": 0, "tracks": 0, "changed": 0, "no_date": 0, "suspect": 0, "original": 0,
+        totals = {"albums": 0, "tracks": 0, "changed": 0, "no_date": 0, "suspect": 0, "checked": 0, "confirmed": 0,
+                  "open": 0, "original": 0,
                   "other_source": 0, "unmatched": 0, "pending": 0}
         self._breaker, self._down, self._outage = True, None, None
         try:
@@ -1919,26 +1976,29 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                  "title": item.title, "artist": item.artist, "mb_artistid": item.mb_artistid,
                  "mb_artistids": item.get("mb_artistids"), "length": item.length,
                  DATE_FIELD: new.get(DATE_FIELD), SUSPECT_FIELD: new.get(SUSPECT_FIELD),
-                 ORIG_ID_FIELD: item.get(ORIG_ID_FIELD), ORIG_SOURCE_FIELD: item.get(ORIG_SOURCE_FIELD)}
+                 ORIG_ID_FIELD: item.get(ORIG_ID_FIELD), ORIG_SOURCE_FIELD: item.get(ORIG_SOURCE_FIELD),
+                 "isrc": item.get("isrc"), CHECKED_FIELD: item.get(CHECKED_FIELD),
+                 CONFIRMED_FIELD: item.get(CONFIRMED_FIELD)}
         mark = len(self._transient)
         failed = False
         try:
             new = {**new, **self.original_fields(probe)}
-        except AdoptionUnknown:
+        except AdoptionUnknown as exc:
             # MusicBrainz answered "no relationship": a value adopted via AcoustID is kept (while the track is still
             # suspect), and so is an original of unknown origin (no source recording id, e.g. read from the file);
             # a relationship-based original follows MusicBrainz' answer - the same rule as on import (_may_keep)
-            failed = True
+            failed = not isinstance(exc, AdoptionSkipped)  # confirmed by the user: decided, nothing failed
             if item.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES:
                 keep = bool(new.get(SUSPECT_FIELD))
             else:
                 keep = not item.get(ORIG_ID_FIELD)
-            new = {**new, **{f: item.get(f) if keep and f in ORIG_LINK_FIELDS else None for f in ORIG_FIELDS}}
+            new = {**new, **{f: item.get(f) if keep and f in ORIG_LINK_FIELDS else None for f in ORIG_FIELDS},
+                   CHECKED_FIELD: item.get(CHECKED_FIELD)}
         except LookupFailed:
             # MusicBrainz not reachable: keep the stored original fields unchanged instead of removing them - an
             # adopted value only while the fresh data still marks the track suspect (it rests on that)
             failed = True
-            new = {**new, **{field: item.get(field) for field in ORIG_FIELDS if item.get(field)}}
+            new = {**new, **{field: item.get(field) for field in (*ORIG_FIELDS, CHECKED_FIELD) if item.get(field)}}
             if new.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES and not new.get(SUSPECT_FIELD):
                 new.update(dict.fromkeys(ORIG_LINK_FIELDS))
         reason = self._pending_reason(mark) if failed else None
@@ -1949,10 +2009,14 @@ class FirstReleaseDatePlugin(BeetsPlugin):
         if failed:
             totals["lookup_failed"] = totals.get("lookup_failed", 0) + 1
         drop_invalid_original(new)
+        if not new.get(SUSPECT_FIELD) or new.get(ORIG_DATE_FIELD):
+            new[CHECKED_FIELD] = None  # only a suspect track without an original date is "checked"
         if not new.get(DATE_FIELD):
             totals["no_date"] += 1
         if new.get(SUSPECT_FIELD):
             totals["suspect"] += 1
+            # resolved: confirmed by the user, else checked by the research; the rest is open
+            totals["confirmed" if item.get(CONFIRMED_FIELD) else "checked" if new.get(CHECKED_FIELD) else "open"] += 1
         if new.get(ORIG_DATE_FIELD):
             totals["original"] += 1
         if new.get(ORIG_SOURCE_FIELD) in ADOPTED_SOURCES:
@@ -1975,7 +2039,8 @@ class FirstReleaseDatePlugin(BeetsPlugin):
                      .get(new.get(ORIG_SOURCE_FIELD), "") + ")"
                      if new.get(ORIG_DATE_FIELD) else "")
                   + (" (remix/edit without link)" if new.get(UNLINKED_FIELD) else "")
-                  + (" (suspect)" if new.get(SUSPECT_FIELD) else "")
+                  + (" (suspect" + (", confirmed" if item.get(CONFIRMED_FIELD) else f", checked: {new[CHECKED_FIELD]}"
+                                    if new.get(CHECKED_FIELD) else "") + ")" if new.get(SUSPECT_FIELD) else "")
                   + (f" (pending: {reason})" if reason else ""))
         if pretend:
             if not keep_mark:
@@ -2218,7 +2283,12 @@ class FirstReleaseDatePlugin(BeetsPlugin):
 
     @staticmethod
     def _header(klass: str, item, kind: str = "", action: str = "") -> None:
-        ui.print_(f"[{klass}] {item.artist} - {item.title}  [{item.album}]  here: {item.get(DATE_FIELD) or '-'}  "
+        mark = ""
+        if item.get(SUSPECT_FIELD) and item.get(CONFIRMED_FIELD):
+            mark = "  (confirmed)"
+        elif item.get(SUSPECT_FIELD) and item.get(CHECKED_FIELD):
+            mark = f"  (checked: {item.get(CHECKED_FIELD)})"
+        ui.print_(f"[{klass}] {item.artist} - {item.title}  [{item.album}]  here: {item.get(DATE_FIELD) or '-'}{mark}  "
                   f"https://musicbrainz.org/recording/{item.mb_trackid}")
         ui.print_(f"    evidence: {EVIDENCE_LABELS[klass]}")
         if kind:

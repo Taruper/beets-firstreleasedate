@@ -16,6 +16,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   AcoustID track id - every other adoption rule is unchanged (same artists and title, same version words, length
   ±5 s, Official release, conflict check). The ISRCs come with the search results already read, no extra request. An
   adoption via ISRC is stored as `original_recording_source = isrc` (`acoustid` when both are shared).
+- Resolved suspect marks (database only, never written into files):
+  `recording_first_release_checked = no earlier recording` is set on a suspect track when the adoption research
+  (`acoustid: adopt`) gives a definite answer that nothing earlier exists - the complete search has no earlier
+  recording of the same artists and title, and none of the track's ISRCs was assigned before its date. An undecided
+  answer (incomplete search, MusicBrainz or AcoustID not reachable) keeps what is stored; the field is removed when
+  the track is no longer suspect, gets an original date, or a definite answer no longer supports it (import, re-import,
+  `mbsync` and `beet firstreleasedate`). `recording_first_release_confirmed = 1` is the user's own decision (`beet
+  modify`): the plugin never writes or removes it and skips the adoption research for such a track (stored values
+  stay, no AcoustID/MusicBrainz adoption requests); the suspect mark is still computed.
+- `beet firstreleasedate`: summary counters `checked`, `confirmed` and `open` (suspect tracks that are neither); the
+  change line shows `(suspect, checked: ...)` / `(suspect, confirmed)`, and `--candidates` marks such tracks. README:
+  query for the open suspect tracks.
 
 ### Changed
 

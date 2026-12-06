@@ -52,7 +52,7 @@ A query for track fields (`title:…`, `recording_first_release_pending:1`) refr
 album; an album query (`album:…`) refreshes the whole album.
 
 The summary line: `FIRSTRELEASEDATE-RESULT albums=…, tracks=…, changed=…, no_date=…, suspect=…,
-original=…, other_source=…, unmatched=…, pending=…` (plus `lookup_failed=…` when a MusicBrainz request failed - stored values
+checked=…, confirmed=…, open=…, original=…, other_source=…, unmatched=…, pending=…` (plus `lookup_failed=…` when a MusicBrainz request failed - stored values
 are then kept -, `tag_retry=…` when a tag deletion that failed earlier was written again, and `adopted=…` when a
 date was adopted via AcoustID). With pending tracks a last line follows: `3 tracks still pending (MusicBrainz
 unreachable) - run again later: beet firstreleasedate --pending`.

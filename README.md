@@ -108,6 +108,30 @@ only) - never treated as "no date". Later:
 beet firstreleasedate --pending
 ```
 
+### Resolved suspect marks
+
+A suspect mark is not meant to stay open forever. With `acoustid: adopt` the plugin researches suspect tracks; when
+the answer is definite - the complete search finds no earlier recording of the same artists and title, and none of
+the track's ISRCs was assigned before its date - it sets `recording_first_release_checked = no earlier recording`. An
+undecided answer (search incomplete, MusicBrainz or AcoustID not reachable) keeps what is stored; the mark is removed
+when the track is no longer suspect, gets an original date, or an earlier recording (or ISRC year) turns up.
+
+Checked a track yourself? Confirm it - the plugin never writes or removes this field, and skips the adoption research
+for the track (no AcoustID/MusicBrainz adoption requests, stored values stay):
+
+```sh
+beet modify recording_first_release_confirmed=1 artist:'The Heptones' title:'Young, Gifted and Black'
+```
+
+`beet firstreleasedate` counts `checked`, `confirmed` and `open` (suspect minus both) next to `suspect`, and
+`--candidates` marks such tracks. The open ones:
+
+```sh
+beet ls recording_first_release_suspect:1 '^recording_first_release_checked::.' '^recording_first_release_confirmed:1'
+```
+
+(`^` negates a term; `::.` matches any non-empty value, so a missing field counts as "not checked".)
+
 A path format or smart playlist template that prefers the source of a remix: [Examples](docs/usage.md#examples).
 
 ## What it stores
@@ -120,6 +144,9 @@ A path format or smart playlist template that prefers the source of a remix: [Ex
   itself. Often a duplicate recording that is not merged at MusicBrainz yet.
 * `recording_first_release_pending` (+ `_reason`) – `1` while a lookup failed because MusicBrainz was not reachable;
   database only, removed by the next successful run. See [Pending tracks](docs/usage.md#pending-tracks).
+* `recording_first_release_checked` – `no earlier recording` when the research resolved a suspect mark;
+  `recording_first_release_confirmed` – `1`, set by you. Both database only, see
+  [Resolved suspect marks](#resolved-suspect-marks).
 
 All fields: [How it works](docs/how-it-works.md#what-it-stores).
 
